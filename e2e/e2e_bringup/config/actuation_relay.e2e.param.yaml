@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    topic: "/control/command/actuation_cmd"
+    topic_type: "tier4_vehicle_msgs/msg/ActuationCommandStamped"
+    remap_topic: "/vehicle/dbw/actuation_cmd"
+    qos_depth: 1
+    transient_local: false
+    best_effort: false
+    enable_relay_control: true
+    srv_name: "/e2e/actuation_relay/operate"
+    enable_keep_publishing: false
+    enable_throttle: false
+    # NOTE: Stock autoware_topic_relay_controller initializes is_relaying_(true)
+    # in src/topic_relay_controller_node.cpp:23. e2e_safety_supervisor MUST call
+    # /e2e/actuation_relay/operate {relay_on: false} immediately upon startup in
+    # DBW_DISCONNECTED/DBW_STANDBY (and keep CAN write driver stopped in DISCONNECTED).

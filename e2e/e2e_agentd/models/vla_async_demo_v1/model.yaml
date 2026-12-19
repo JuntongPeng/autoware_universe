@@ -1,0 +1,67 @@
+schema_version: 1
+id: vla_async_demo_v1
+name: "VLA Async Dual-Rate Demo"
+version: "0.1.0"
+runtime: vla_async
+artifact_entry: "models/vla_async_demo_v1/vla_checkpoint.safetensors"
+plugins_path: null
+min_sm_arch: "8.9"
+estimated_vram_mb: 16384
+
+execution:
+  target_hz: 10.0
+  max_inference_ms: 120.0
+  warmup_iters: 3
+  frame_reset_on_gap_ms: 1500
+  runtime_args:
+    precision: bf16
+    use_cuda_graph: false
+    vla_backbone_hz: 3.0
+
+modalities:
+  required:
+    cameras:
+      count: 6
+      order: [FRONT, BACK, FRONT_LEFT, BACK_LEFT, FRONT_RIGHT, BACK_RIGHT]
+      width: 1280
+      height: 720
+      encoding: rgb8
+      intrinsics_required: true
+      extrinsics_frame: base_link
+      rectify: false
+    ego_state:
+      needs_accel: true
+      history_s: 1.0
+  optional:
+    lidar:
+      logical_id: lidar_top
+      format: xyzi
+      min_points: 500
+      roi_m: [-50, -30, -3, 80, 30, 5]
+    radar:
+      max_objects: 64
+      frame: base_link
+    gnss_goal:
+      frame: odom
+    nav_command:
+      enum: [LEFT, RIGHT, STRAIGHT, LANE_FOLLOW, CHANGE_LEFT, CHANGE_RIGHT]
+      default: LANE_FOLLOW
+
+outputs:
+  trajectory:
+    frame: base_link_t_capture
+    fields: [x, y, yaw, vx]
+    horizon_s: 3.0
+    dt_s: 0.25
+    num_points: 12
+    includes_t0: true
+    multi_modal: false
+  aux_outputs: [language_rationale]
+
+transport:
+  preferred_local: shm_ipc
+  preferred_lan: lan_nvjpeg_q90
+  max_wire_mbps: 350
+  max_frame_age_ms: 600
+  lease_ttl_ms: 300
+  allow_drop_optional: true

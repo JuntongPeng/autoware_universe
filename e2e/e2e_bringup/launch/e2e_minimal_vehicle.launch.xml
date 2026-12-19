@@ -1,0 +1,131 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    Minimal Autoware E2E vehicle bringup (NO ADAPI, NO diagnostic_graph_*,
+    NO driving_mode_manager, NO operation_mode_transition_manager, NO shift_decider).
+
+    Usage:
+      ros2 launch e2e_bringup e2e_minimal_vehicle.launch.xml \
+        dbw_stage:=DISCONNECTED \
+        vehicle_info_param_file:=/path/to/vehicle_info.param.yaml \
+        raw_vehicle_cmd_converter_param_file:=/path/to/raw_vehicle_cmd_converter.param.yaml
+  -->
+  <arg name="dbw_stage" default="DISCONNECTED" description="DISCONNECTED | STANDBY | ENGAGED (only STANDBY/ENGAGED spawn converter+relay)"/>
+  <arg name="enable_aeb" default="true"/>
+  <arg name="enable_imu_corrector" default="true"/>
+  <arg name="enable_safety_supervisor_node" default="true"/>
+  <arg name="launch_dbw_actuation_path" default="false" description="Set true only when DBW_STANDBY or DBW_ENGAGED"/>
+
+  <!-- Config files -->
+  <arg name="vehicle_info_param_file" default="$(find-pkg-share autoware_vehicle_info_utils)/config/vehicle_info.param.yaml"/>
+  <arg name="trajectory_follower_param_file" default="$(find-pkg-share autoware_trajectory_follower_node)/param/trajectory_follower_node.param.yaml"/>
+  <arg name="lateral_controller_param_file" default="$(find-pkg-share autoware_trajectory_follower_node)/param/lateral/mpc.param.yaml"/>
+  <arg name="longitudinal_controller_param_file" default="$(find-pkg-share autoware_trajectory_follower_node)/param/longitudinal/pid.param.yaml"/>
+  <arg name="control_command_gate_param_file" default="$(find-pkg-share e2e_bringup)/config/control_command_gate.e2e.param.yaml"/>
+  <arg name="raw_vehicle_cmd_converter_param_file" default="$(find-pkg-share autoware_raw_vehicle_cmd_converter)/config/raw_vehicle_cmd_converter.param.yaml"/>
+  <arg name="aeb_param_file" default="$(find-pkg-share e2e_bringup)/config/aeb.e2e.param.yaml"/>
+  <arg name="mrm_steering_hold_param_file" default="$(find-pkg-share e2e_bringup)/config/mrm_steering_hold.e2e.param.yaml"/>
+  <arg name="imu_corrector_param_file" default="$(find-pkg-share e2e_bringup)/config/imu_corrector.e2e.param.yaml"/>
+  <arg name="actuation_relay_param_file" default="$(find-pkg-share e2e_bringup)/config/actuation_relay.e2e.param.yaml"/>
+  <arg name="aeb_pointcloud_topic" default="/sensing/lidar/top/pointcloud_before_sync"/>
+
+  <!-- Network isolation: keep Host ECU DDS strictly on loopback -->
+  <set_env name="ROS_LOCALHOST_ONLY" value="1"/>
+  <set_env name="CYCLONEDDS_URI" value="file://$(find-pkg-share e2e_bringup)/config/cyclonedds_localhost.xml"/>
+
+  <!-- 1. IMU static bias correction (dynamic NDT gyro bias disabled) -->
+  <node pkg="autoware_imu_corrector" exec="imu_corrector_node" name="imu_corrector" output="screen" if="$(var enable_imu_corrector)">
+    <param from="$(var imu_corrector_param_file)"/>
+    <remap from="input" to="/sensing/imu/imu_raw"/>
+    <remap from="output" to="/sensing/imu/imu_data"/>
+  </node>
+
+  <!-- 2. Trajectory follower (MPC lateral + PID longitudinal @ 33.3 Hz, odom frame) -->
+  <node pkg="autoware_trajectory_follower_node" exec="controller_node_exe" name="trajectory_follower" namespace="control" output="screen">
+    <param from="$(var vehicle_info_param_file)"/>
+    <param from="$(var trajectory_follower_param_file)"/>
+    <param from="$(var lateral_controller_param_file)"/>
+    <param from="$(var longitudinal_controller_param_file)"/>
+    <param name="lateral_controller_mode" value="mpc"/>
+    <param name="longitudinal_controller_mode" value="pid"/>
+    <param name="enable_control_cmd_horizon_pub" value="false"/>
+    <remap from="~/input/reference_trajectory" to="/e2e/validated_trajectory"/>
+    <remap from="~/input/current_odometry" to="/localization/kinematic_state"/>
+    <remap from="~/input/current_steering" to="/vehicle/status/steering_status"/>
+    <remap from="~/input/current_accel" to="/localization/acceleration"/>
+    <remap from="~/input/current_operation_mode" to="/e2e/operation_mode_state"/>
+    <remap from="~/input/steering_offset_update" to="/vehicle/calibration/steer_offset_estimator/steering_offset_update"/>
+    <remap from="~/output/control_cmd" to="/control/trajectory_follower/control_cmd"/>
+    <remap from="~/output/predicted_trajectory" to="/control/trajectory_follower/predicted_trajectory"/>
+  </node>
+
+  <!-- 3. Control command gate (sources: 11=stop, 12=main, 22=in_lane_stop; Bug 1 fixed) -->
+  <node pkg="autoware_control_command_gate" exec="control_command_gate_node" name="control_command_gate" namespace="control" output="screen">
+    <param from="$(var vehicle_info_param_file)"/>
+    <param from="$(var control_command_gate_param_file)"/>
+    <remap from="~/output/control" to="/control/command/control_cmd"/>
+    <remap from="~/output/gear" to="/control/command/gear_cmd"/>
+    <remap from="~/output/turn_indicators" to="/control/command/turn_indicators_cmd"/>
+    <remap from="~/output/hazard_lights" to="/control/command/hazard_lights_cmd"/>
+    <remap from="~/inputs/main/control" to="/control/trajectory_follower/control_cmd"/>
+    <remap from="~/inputs/main/gear" to="/e2e/cmd/main/gear"/>
+    <remap from="~/inputs/main/turn_indicators" to="/e2e/cmd/main/turn_indicators"/>
+    <remap from="~/inputs/main/hazard_lights" to="/e2e/cmd/main/hazard_lights"/>
+    <remap from="~/inputs/stop/control" to="/e2e/cmd/stop/control"/>
+    <remap from="~/inputs/stop/gear" to="/e2e/cmd/stop/gear"/>
+    <remap from="~/inputs/stop/turn_indicators" to="/e2e/cmd/stop/turn_indicators"/>
+    <remap from="~/inputs/stop/hazard_lights" to="/e2e/cmd/stop/hazard_lights"/>
+    <remap from="~/inputs/in_lane_stop/control" to="/control/control_command_gate/inputs/in_lane_stop/control"/>
+    <remap from="~/inputs/in_lane_stop/gear" to="/e2e/cmd/in_lane_stop/gear"/>
+    <remap from="~/inputs/in_lane_stop/turn_indicators" to="/e2e/cmd/in_lane_stop/turn_indicators"/>
+    <remap from="~/inputs/in_lane_stop/hazard_lights" to="/e2e/cmd/in_lane_stop/hazard_lights"/>
+  </node>
+
+  <!-- 4. MRM steering-hold stop operator (Bug 2: trigger via InLaneStopTrigger.trigger bool) -->
+  <node pkg="autoware_mrm_steering_hold_stop_operator" exec="autoware_mrm_steering_hold_stop_operator_node" name="mrm_steering_hold_stop_operator" namespace="control" output="screen">
+    <param from="$(var mrm_steering_hold_param_file)"/>
+    <remap from="~/input/trigger" to="/system/in_lane_stop/trigger"/>
+    <remap from="~/input/steering_status" to="/vehicle/status/steering_status"/>
+    <remap from="~/input/kinematic_state" to="/localization/kinematic_state"/>
+    <remap from="~/input/acceleration" to="/localization/acceleration"/>
+    <remap from="~/output/control" to="/control/control_command_gate/inputs/in_lane_stop/control"/>
+    <remap from="~/debug/status" to="/control/mrm_steering_hold_stop_operator/debug/status"/>
+  </node>
+
+  <!-- 5. Autonomous Emergency Braking (standalone raw pointcloud + IMU path, no HD map/objects) -->
+  <node pkg="autoware_autonomous_emergency_braking" exec="autoware_autonomous_emergency_braking" name="autonomous_emergency_braking" namespace="control" output="screen" if="$(var enable_aeb)">
+    <param from="$(var vehicle_info_param_file)"/>
+    <param from="$(var aeb_param_file)"/>
+    <remap from="~/input/pointcloud" to="$(var aeb_pointcloud_topic)"/>
+    <remap from="~/input/velocity" to="/vehicle/status/velocity_status"/>
+    <remap from="~/input/imu" to="/sensing/imu/imu_data"/>
+    <remap from="~/input/predicted_trajectory" to="/control/trajectory_follower/predicted_trajectory"/>
+  </node>
+
+  <!-- 6. Raw vehicle command converter (DBW_STANDBY / DBW_ENGAGED only; stopped in DISCONNECTED) -->
+  <node pkg="autoware_raw_vehicle_cmd_converter" exec="autoware_raw_vehicle_cmd_converter_node" name="raw_vehicle_cmd_converter" namespace="vehicle" output="screen" if="$(var launch_dbw_actuation_path)">
+    <param from="$(var raw_vehicle_cmd_converter_param_file)"/>
+    <param name="use_vehicle_adaptor" value="false"/>
+    <remap from="~/input/control_cmd" to="/control/command/control_cmd"/>
+    <remap from="~/input/odometry" to="/localization/kinematic_state"/>
+    <remap from="~/input/steering" to="/vehicle/status/steering_status"/>
+    <remap from="~/input/actuation_status" to="/vehicle/status/actuation_status"/>
+    <remap from="~/output/actuation_cmd" to="/control/command/actuation_cmd"/>
+    <remap from="~/output/steering_status" to="/vehicle/status/steering_status"/>
+    <remap from="~/output/control_component_latency" to="/control/control_component_latency"/>
+  </node>
+
+  <!-- 7. Defense-in-depth actuation relay (gates /control/command/actuation_cmd -> /vehicle/dbw/actuation_cmd).
+          IMPORTANT: stock autoware_topic_relay_controller initializes is_relaying_=true;
+          e2e_safety_supervisor immediately sends relay_on=false via /e2e/actuation_relay/operate
+          until DBW_ENGAGED pre-arm checks succeed. -->
+  <node pkg="autoware_topic_relay_controller" exec="autoware_topic_relay_controller_node" name="actuation_relay" namespace="e2e" output="screen" if="$(var launch_dbw_actuation_path)">
+    <param from="$(var actuation_relay_param_file)"/>
+  </node>
+
+  <!-- 8. E2E Safety Supervisor (100 Hz state machine, kinematic gate, AEB/TTC/lease monitor) -->
+  <node pkg="e2e_safety_supervisor" exec="e2e_safety_supervisor_node" name="e2e_safety_supervisor" namespace="e2e" output="screen" if="$(var enable_safety_supervisor_node)">
+    <param from="$(var vehicle_info_param_file)"/>
+    <param name="initial_dbw_stage" value="$(var dbw_stage)"/>
+  </node>
+</launch>

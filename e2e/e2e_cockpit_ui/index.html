@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="In-car End-to-End autonomous driving cockpit UI with 60 FPS BEV visualization, dynamic sensor toggles, 3-stage DBW interlocks, MCAP Shadow Mode recorder, and LAN model spin-up." />
+  <title>E2E Driving Cockpit — Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310151c'/%3E%3Cpath d='M16 5L26 25H6L16 5Z' fill='none' stroke='%2325a5d8' stroke-width='2.6' stroke-linejoin='round'/%3E%3Ccircle cx='16' cy='19' r='2.6' fill='%232bb67e'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles/index.css" />
+</head>
+<body>
+  <div class="cockpit-shell" id="cockpit-shell">
+    <!-- Top Bar: (2) DBW Connection & Engage Interlock Bar -->
+    <header class="interlock-bar" id="interlock-bar" role="banner">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div class="brand-text">
+          <h1 class="brand-title">E2E Cockpit</h1>
+          <span class="brand-sub" id="conn-status-text">LINKING…</span>
+        </div>
+      </div>
+
+      <!-- 3-Stage DBW Isolation Switch -->
+      <div class="stage-switch" id="dbw-stage-switch" role="group" aria-label="DBW Isolation Stage">
+        <button type="button" class="stage-btn active" id="btn-stage-disconnected" data-stage="DISCONNECTED">
+          DISCONNECTED
+        </button>
+        <button type="button" class="stage-btn" id="btn-stage-standby" data-stage="STANDBY">
+          STANDBY
+        </button>
+        <button type="button" class="stage-btn stage-btn-hold" id="btn-stage-engaged" data-stage="ENGAGED"
+                title="Press and hold 1.0s to arm active DBW control">
+          <span class="hold-progress" id="engage-hold-progress"></span>
+          <span class="hold-label">HOLD TO ENGAGE</span>
+        </button>
+      </div>
+
+      <!-- Pre-Arm Checklist Pill -->
+      <div class="prearm-anchor">
+        <button type="button" class="interlock-pill" id="btn-prearm-toggle" aria-expanded="false" aria-controls="prearm-popover">
+          <span class="status-dot" id="prearm-dot"></span>
+          <span id="prearm-summary">PRE-ARM 0/9</span>
+        </button>
+        <div class="popover-panel hidden" id="prearm-popover" role="dialog" aria-label="Pre-Arm Interlock Checklist">
+          <div class="popover-head">
+            <h2>Pre-Arm Checklist</h2>
+            <button type="button" class="icon-btn" id="btn-prearm-close" aria-label="Close checklist">×</button>
+          </div>
+          <ul class="check-list" id="prearm-list"></ul>
+        </div>
+      </div>
+
+      <!-- Mode Toggle (MANUAL / SHADOW / AUTO) -->
+      <div class="mode-switch" id="mode-switch" role="group" aria-label="Driving Mode">
+        <button type="button" class="mode-btn" id="btn-mode-manual" data-mode="MANUAL">MANUAL</button>
+        <button type="button" class="mode-btn" id="btn-mode-shadow" data-mode="SHADOW">SHADOW</button>
+        <button type="button" class="mode-btn" id="btn-mode-auto" data-mode="AUTO" disabled>AUTO</button>
+      </div>
+
+      <!-- Driver Override / Fault Status Indicator -->
+      <div class="override-badge hidden" id="override-badge" role="alert">
+        <span id="override-text">DRIVER OVERRIDE</span>
+      </div>
+
+      <!-- MRM Reset + High-Priority E-Stop -->
+      <div class="estop-cluster">
+        <button type="button" class="btn-reset-mrm hidden" id="btn-mrm-reset">RESET MRM</button>
+        <button type="button" class="btn-estop" id="btn-estop" aria-label="Emergency Stop (Hotkey Esc or Space)">
+          E-STOP
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <main class="workspace-grid" id="workspace-grid">
+      <!-- Left Drawer: (1) Sensor Stream Matrix -->
+      <aside class="drawer drawer-left" id="sensor-drawer" aria-label="Sensor Stream Matrix">
+        <div class="drawer-header">
+          <h2 class="drawer-title">Sensor Matrix</h2>
+          <button type="button" class="icon-btn" id="btn-toggle-sensor-drawer" aria-label="Collapse sensor matrix">«</button>
+        </div>
+        <div class="preset-bar" id="sensor-presets" role="group" aria-label="Sensor presets"></div>
+        <div class="mask-readout mono" id="mask-readout">EN 0x00000 · VAL 0x00000</div>
+        <div class="sensor-list" id="sensor-list"></div>
+      </aside>
+
+      <!-- Center Viewport: 60 FPS BEV Canvas + Collapsible 2x3 MJPEG Camera Strip -->
+      <section class="viewport-pane" id="viewport-pane" aria-label="BEV Cockpit Viewport">
+        <div class="viewport-toolbar">
+          <div class="toolbar-left">
+            <button type="button" class="chip-btn" id="btn-open-sensors">Sensors</button>
+            <div class="view-seg" role="group" aria-label="Viewport Layout">
+              <button type="button" class="view-btn active" id="btn-view-split" data-layout="split">Split</button>
+              <button type="button" class="view-btn" id="btn-view-bev" data-layout="bev">BEV</button>
+              <button type="button" class="view-btn" id="btn-view-cam" data-layout="cam">Cam Wall</button>
+            </div>
+          </div>
+          <div class="hud-readouts mono" id="hud-readouts">
+            <span class="hud-item"><strong>V</strong> <span id="hud-speed">0.0</span> km/h</span>
+            <span class="hud-item"><strong>AX</strong> <span id="hud-accel">0.00</span> m/s²</span>
+            <span class="hud-item"><strong>STR</strong> <span id="hud-steer">0.0</span>°</span>
+            <span class="hud-item"><strong>GEAR</strong> <span id="hud-gear">N</span></span>
+            <span class="hud-item"><strong>STATE</strong> <span id="hud-state">DISCONNECTED</span></span>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="chip-btn" id="btn-open-devices">Devices</button>
+          </div>
+        </div>
+
+        <div class="viewport-content layout-split" id="viewport-content">
+          <div class="bev-wrap" id="bev-wrap">
+            <canvas id="bev-canvas" aria-label="60 FPS Bird's Eye View telemetry canvas"></canvas>
+            <div class="bev-legend mono">
+              <span><i class="swatch swatch-traj"></i>E2E Trajectory</span>
+              <span><i class="swatch swatch-shadow"></i>Shadow Corridor</span>
+              <span><i class="swatch swatch-radar"></i>Radar Doppler</span>
+              <span><i class="swatch swatch-aeb"></i>AEB TTC Arc</span>
+              <span class="fps-counter" id="bev-fps">60 FPS</span>
+            </div>
+            <div class="supervisor-banner hidden" id="supervisor-banner"></div>
+          </div>
+
+          <div class="cam-strip" id="cam-strip" aria-label="Hardware-downsampled camera feeds">
+            <div class="cam-tile" data-cam="cam_front"><canvas id="canvas-cam_front" width="480" height="270" aria-label="Front camera feed"></canvas></div>
+            <div class="cam-tile" data-cam="cam_fl"><canvas id="canvas-cam_fl" width="480" height="270" aria-label="Front-left camera feed"></canvas></div>
+            <div class="cam-tile" data-cam="cam_fr"><canvas id="canvas-cam_fr" width="480" height="270" aria-label="Front-right camera feed"></canvas></div>
+            <div class="cam-tile" data-cam="cam_back"><canvas id="canvas-cam_back" width="480" height="270" aria-label="Back camera feed"></canvas></div>
+            <div class="cam-tile" data-cam="cam_bl"><canvas id="canvas-cam_bl" width="480" height="270" aria-label="Back-left camera feed"></canvas></div>
+            <div class="cam-tile" data-cam="cam_br"><canvas id="canvas-cam_br" width="480" height="270" aria-label="Back-right camera feed"></canvas></div>
+          </div>
+        </div>
+
+        <!-- Compact HIL Fault-Injection Test Bench -->
+        <div class="hil-bar" id="hil-bar" role="group" aria-label="HIL Test Bench Fault Injection">
+          <span class="hil-label">HIL TEST</span>
+          <button type="button" class="hil-btn" id="btn-fault-brake" data-fault="brake_override">Brake Override</button>
+          <button type="button" class="hil-btn" id="btn-fault-aeb" data-fault="aeb_obstacle">AEB Obstacle</button>
+          <button type="button" class="hil-btn" id="btn-fault-radar" data-fault="radar_cutin">Radar Cut-In</button>
+          <button type="button" class="hil-btn hil-btn-warn" id="btn-fault-unplug" data-fault="unplug_lan_cable">Unplug LAN Cable</button>
+          <button type="button" class="hil-btn hil-btn-clear" id="btn-fault-clear" data-fault="clear_faults">Clear Faults</button>
+          <div class="toast-slot mono" id="toast-slot" role="status" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- Right Drawer: (4) Device & Model Spin-Up Drawer -->
+      <aside class="drawer drawer-right" id="device-drawer" aria-label="Device and Model Spin-Up">
+        <div class="drawer-header">
+          <h2 class="drawer-title">Compute &amp; Model</h2>
+          <div class="header-actions">
+            <button type="button" class="chip-btn chip-btn-sm" id="btn-open-static-modal">+ Static IP</button>
+            <button type="button" class="icon-btn" id="btn-toggle-device-drawer" aria-label="Collapse device drawer">»</button>
+          </div>
+        </div>
+
+        <div class="device-cards" id="device-cards"></div>
+
+        <div class="spinup-form" id="spinup-form">
+          <div class="form-row">
+            <label for="sel-model">Model Manifest</label>
+            <select id="sel-model"></select>
+          </div>
+          <div class="form-row form-row-2">
+            <div>
+              <label for="sel-checkpoint">Checkpoint</label>
+              <select id="sel-checkpoint"></select>
+            </div>
+            <div>
+              <label for="sel-transport">Transport</label>
+              <select id="sel-transport">
+                <option value="local_cuda_ipc">local_cuda_ipc</option>
+                <option value="lan_nvjpeg_q90">lan_nvjpeg_q90</option>
+                <option value="lan_nvjpeg_q95">lan_nvjpeg_q95</option>
+                <option value="lan_nvjpeg_q80_half">lan_nvjpeg_q80_half</option>
+                <option value="lan_raw_resized">lan_raw_resized</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="button" class="btn-secondary" id="btn-preflight">Preflight</button>
+            <button type="button" class="btn-primary" id="btn-spinup">Spin Up</button>
+            <button type="button" class="btn-danger-outline" id="btn-stop-session" disabled>Stop</button>
+          </div>
+          <div class="stepper" id="warmup-stepper" aria-label="Spin-up progress">
+            <span class="step" data-step="ALLOCATING">Alloc</span>
+            <span class="step" data-step="LOADING">Load</span>
+            <span class="step" data-step="WARMING">WarmUp</span>
+            <span class="step" data-step="HEALTHY">Healthy</span>
+          </div>
+          <div class="preflight-box mono hidden" id="preflight-box"></div>
+        </div>
+
+        <!-- Latency Breakdown Bar -->
+        <div class="latency-card">
+          <div class="card-head">
+            <span>End-to-End Latency</span>
+            <span class="mono" id="latency-total-text">0.0 / 500 ms</span>
+          </div>
+          <div class="latency-bar" id="latency-bar">
+            <div class="lat-seg lat-sync" id="lat-seg-sync" title="Sync"></div>
+            <div class="lat-seg lat-encode" id="lat-seg-encode" title="Encode"></div>
+            <div class="lat-seg lat-rtt" id="lat-seg-rtt" title="LAN RTT"></div>
+            <div class="lat-seg lat-infer" id="lat-seg-infer" title="Inference"></div>
+            <div class="lat-seg lat-decode" id="lat-seg-decode" title="Decode"></div>
+            <div class="lat-seg lat-bridge" id="lat-seg-bridge" title="Bridge"></div>
+          </div>
+          <div class="latency-legend mono" id="latency-legend">
+            sync 0 · enc 0 · rtt 0 · inf 0 · dec 0 · br 0 ms
+          </div>
+        </div>
+
+        <!-- Live Log Stream -->
+        <div class="log-panel">
+          <div class="card-head">
+            <label for="sel-log-target">Live Log Stream</label>
+            <select id="sel-log-target" class="sel-compact">
+              <option value="model_session">model_session</option>
+              <option value="e2e_runtime_bridge">e2e_runtime_bridge</option>
+              <option value="e2e_sensor_hub">e2e_sensor_hub</option>
+              <option value="local_odom">local_odom</option>
+              <option value="dbw_bridge">dbw_bridge</option>
+              <option value="e2e_recorder">e2e_recorder</option>
+            </select>
+          </div>
+          <pre class="log-stream mono" id="log-stream" aria-live="off">Waiting for logs…</pre>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Bottom Dock: (3) Recorder & Shadow Mode Studio -->
+    <footer class="recorder-dock" id="recorder-dock" aria-label="Recorder and Shadow Mode Studio">
+      <div class="rec-col rec-controls">
+        <div class="card-head">
+          <h2>Recorder Studio</h2>
+          <span class="rec-badge mono" id="rec-state-badge">STANDBY</span>
+        </div>
+        <div class="rec-row">
+          <select id="sel-rec-mode" aria-label="Recording mode">
+            <option value="SHADOW_RING">Shadow 30s</option>
+            <option value="SHADOW_CONTINUOUS">Shadow Cont.</option>
+            <option value="MANUAL">Manual MCAP</option>
+          </select>
+          <select id="sel-rec-profile" aria-label="Recording profile">
+            <option value="minimal_shadow">minimal_shadow</option>
+            <option value="training_full">training_full</option>
+            <option value="debug_raw">debug_raw</option>
+          </select>
+          <button type="button" class="btn-rec" id="btn-rec-start">REC</button>
+          <button type="button" class="btn-secondary" id="btn-rec-stop" disabled>STOP</button>
+        </div>
+        <div class="disk-row mono">
+          <span id="disk-stats-text">0.0 MB/s · Free — GB</span>
+          <span class="disk-pill" id="disk-level-pill">OK</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="ring-fill-bar"></div>
+        </div>
+      </div>
+
+      <div class="rec-col rec-metrics">
+        <div class="card-head">
+          <span>Shadow Divergence</span>
+          <span class="mono" id="shadow-flag-text">ALIGNED</span>
+        </div>
+        <div class="gauge-strip mono">
+          <div class="gauge"><span class="g-label">ADE</span><strong id="gauge-ade">0.00m</strong></div>
+          <div class="gauge"><span class="g-label">FDE 1s</span><strong id="gauge-fde1">0.00m</strong></div>
+          <div class="gauge"><span class="g-label">FDE 2s</span><strong id="gauge-fde2">0.00m</strong></div>
+          <div class="gauge"><span class="g-label">FDE 3s</span><strong id="gauge-fde3">0.00m</strong></div>
+        </div>
+        <canvas id="ade-sparkline" width="320" height="44" aria-label="ADE 60-second sparkline"></canvas>
+      </div>
+
+      <div class="rec-col rec-bookmark">
+        <div class="card-head">
+          <span>Event Clip Flush [−15s / +10s]</span>
+          <span class="mono" id="clip-count-text">0 clips</span>
+        </div>
+        <div class="tag-row" id="tag-chips" role="group" aria-label="Bookmark tags">
+          <button type="button" class="tag-chip active" data-tag="edge-case">edge-case</button>
+          <button type="button" class="tag-chip" data-tag="cut-in">cut-in</button>
+          <button type="button" class="tag-chip" data-tag="hard-brake">hard-brake</button>
+          <button type="button" class="tag-chip" data-tag="bad-weather">bad-weather</button>
+        </div>
+        <div class="rec-row">
+          <input type="text" id="input-bookmark-label" placeholder="Clip label (optional)" maxlength="32" />
+          <button type="button" class="btn-bookmark" id="btn-bookmark" title="Flush 30s ring clip (Hotkey B)">
+            Bookmark (B)
+          </button>
+        </div>
+      </div>
+
+      <div class="rec-col rec-clips">
+        <div class="card-head">
+          <span>Recent Clips</span>
+          <span class="mono" id="ring-window-text">Ring 30s</span>
+        </div>
+        <ul class="clip-list mono" id="clip-list">
+          <li class="clip-empty">No clips flushed yet.</li>
+        </ul>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Modal: Add Static LAN e2e-agentd IP -->
+  <div class="modal-backdrop hidden" id="static-ip-modal" role="dialog" aria-modal="true" aria-labelledby="static-modal-title">
+    <div class="modal-card">
+      <div class="popover-head">
+        <h2 id="static-modal-title">Add Static LAN Agent</h2>
+        <button type="button" class="icon-btn" id="btn-close-static-modal" aria-label="Close modal">×</button>
+      </div>
+      <div class="form-row">
+        <label for="input-static-host">Host / IP Address</label>
+        <input type="text" id="input-static-host" placeholder="192.168.10.50" />
+      </div>
+      <div class="form-row">
+        <label for="input-static-port">HTTP Control Port</label>
+        <input type="number" id="input-static-port" value="8420" min="1" max="65535" />
+      </div>
+      <div class="form-actions">
+        <button type="button" class="btn-secondary" id="btn-cancel-static">Cancel</button>
+        <button type="button" class="btn-primary" id="btn-save-static">Register</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

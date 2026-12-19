@@ -1,0 +1,53 @@
+/**:
+  ros__parameters:
+    # Command sources aligned with e2e_safety_supervisor & Default/E2E wiring.
+    # Reserved IDs: builtin (0), unknown (65535).
+    inputs: [11, 12, 22]
+    inputs_names:
+      11: stop
+      12: main
+      22: in_lane_stop
+
+    rate: 30.0
+    builtin_emergency_acceleration: -2.4
+    stop_hold_acceleration: -1.5
+    emergency_acceleration: -2.4
+    moderate_stop_acceleration: -1.5
+
+    # Tighter timeouts for E2E/LAN fail-safe reaction (< 1.0s end-to-end).
+    # Note: TimeoutDiag starts STALE (3 >= ERROR=2) and updates on the 0.5s diag timer,
+    # so e2e_safety_supervisor must stream finite msgs >= 0.5s before calling ~/source/change.
+    diag_timeout_warn_duration: 0.2
+    diag_timeout_error_duration: 0.5
+    stop_check_duration: 1.0
+
+    enable_command_limit_filter: true
+
+    # BUG 1 FIX: control_command_filter.cpp clamps symmetrically to +-lon_acc_lim_for_lon_vel
+    # and +-lon_jerk_lim_for_lon_acc. Stock defaults ([5,5,5,4] / [80,5,5,4]) clip MRM emergency
+    # braking (-6.0 m/s^2 / -20.0 m/s^3). Keep kinematic gate at 5.0 / 8.0 inside
+    # e2e_safety_supervisor while raising nominal_filter above MRM emergency limits.
+    nominal_filter:
+      vel_lim: 25.0
+      reference_speed_points: [0.1, 0.3, 20.0, 30.0]
+      steer_cmd_lim: [1.0, 1.0, 1.0, 0.8]
+      steer_rate_lim_for_steer_cmd: [1.0, 1.0, 1.0, 0.8]
+      lon_acc_lim_for_lon_vel: [6.5, 6.5, 6.5, 6.5]
+      lon_jerk_lim_for_lon_acc: [80.0, 25.0, 25.0, 25.0]
+      lat_acc_lim_for_steer_cmd: [5.0, 5.0, 5.0, 4.0]
+      lat_jerk_lim_for_steer_cmd: [7.0, 7.0, 7.0, 6.0]
+      lat_jerk_lim_for_steer_rate: 10.0
+      steer_cmd_diff_lim_from_current_steer: [1.0, 1.0, 1.0, 0.8]
+
+    # Strict smooth ramp applied during SHADOW -> AUTO engagement (first 1.2s).
+    transition_filter:
+      vel_lim: 25.0
+      reference_speed_points: [20.0, 30.0]
+      steer_cmd_lim: [1.0, 0.8]
+      steer_rate_lim_for_steer_cmd: [1.0, 0.8]
+      lon_acc_lim_for_lon_vel: [1.0, 0.9]
+      lon_jerk_lim_for_lon_acc: [0.5, 0.4]
+      lat_acc_lim_for_steer_cmd: [2.0, 1.8]
+      lat_jerk_lim_for_steer_cmd: [7.0, 6.0]
+      lat_jerk_lim_for_steer_rate: 10.0
+      steer_cmd_diff_lim_from_current_steer: [1.0, 0.8]

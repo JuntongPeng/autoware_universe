@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    base_link: "base_link"
+    angular_velocity_offset_x: 0.0    # [rad/s]
+    angular_velocity_offset_y: 0.0    # [rad/s]
+    angular_velocity_offset_z: 0.0    # [rad/s]
+    angular_velocity_stddev_xx: 0.03  # [rad/s]
+    angular_velocity_stddev_yy: 0.03  # [rad/s]
+    angular_velocity_stddev_zz: 0.03  # [rad/s]
+    acceleration_stddev: 10000.0
+    on_off_correction:
+      correct_for_static_bias: true
+      # Disabled in E2E bypass mode because gyro_bias_estimator depends on HD-map NDT pose.
+      # Dynamic bias tracking is handled online during standstill by e2e_sensor_hub::LocalOdomIntegrator.
+      correct_for_dynamic_bias: false
+      correct_for_scale: false

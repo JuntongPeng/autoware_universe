@@ -1,0 +1,67 @@
+schema_version: 1
+id: vad_carla_tiny_v1
+name: "VAD CARLA Tiny"
+version: "0.1.0"
+runtime: tensorrt_cpp
+artifact_entry: "models/vad_carla_tiny_v1/vad-carla-tiny_backbone.engine"
+plugins_path: "/opt/autoware/lib/libautoware_tensorrt_plugins.so"
+min_sm_arch: "8.6"
+estimated_vram_mb: 6144
+
+execution:
+  target_hz: 10.0
+  max_inference_ms: 80.0
+  warmup_iters: 3
+  frame_reset_on_gap_ms: 1000
+  runtime_args:
+    precision: fp16
+    use_cuda_graph: false
+    vla_backbone_hz: null
+
+modalities:
+  required:
+    cameras:
+      count: 6
+      order: [FRONT, BACK, FRONT_LEFT, BACK_LEFT, FRONT_RIGHT, BACK_RIGHT]
+      width: 1600
+      height: 900
+      encoding: bgr8
+      intrinsics_required: true
+      extrinsics_frame: base_link
+      rectify: false
+    ego_state:
+      needs_accel: true
+      history_s: 0.0
+  optional:
+    lidar:
+      logical_id: lidar_top
+      format: xyzi
+      min_points: 1000
+      roi_m: [-30, -16, -2, 30, 16, 4]
+    radar:
+      max_objects: 64
+      frame: base_link
+    gnss_goal:
+      frame: odom
+    nav_command:
+      enum: [LEFT, RIGHT, STRAIGHT, LANE_FOLLOW, CHANGE_LEFT, CHANGE_RIGHT]
+      default: LANE_FOLLOW
+
+outputs:
+  trajectory:
+    frame: base_link_t_capture
+    fields: [x, y, yaw, vx]
+    horizon_s: 3.0
+    dt_s: 0.5
+    num_points: 6
+    includes_t0: false
+    multi_modal: true
+  aux_outputs: [objects_3d, map_polylines]
+
+transport:
+  preferred_local: cuda_ipc
+  preferred_lan: lan_nvjpeg_q90
+  max_wire_mbps: 450
+  max_frame_age_ms: 400
+  lease_ttl_ms: 300
+  allow_drop_optional: true
