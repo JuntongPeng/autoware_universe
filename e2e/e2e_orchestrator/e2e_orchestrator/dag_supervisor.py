@@ -27,6 +27,7 @@ MODALITY_MASK: Dict[str, int] = {
     "imu_raw": 1 << 16,
     "local_odom": 1 << 17,
     "gnss_rx": 1 << 18,
+    "vehicle_can": 1 << 19,
 }
 
 ALL_CAMS_6 = 0x3F
@@ -109,15 +110,30 @@ class UnitRecord:
 class DagSupervisor:
     """Thread-safe DAG unit supervisor with dependency guards and ring logs."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        available_specs: Optional[List[Dict[str, object]]] = None,
+        initial_sensors_running: bool = True,
+    ) -> None:
         self._lock = threading.RLock()
         self.units: Dict[str, UnitRecord] = {}
+        self.active_specs: List[Dict[str, object]] = (
+            [dict(s) for s in available_specs] if available_specs is not None else [dict(s) for s in SENSOR_SPECS]
+        )
+        self.active_presets: Dict[str, Dict[str, object]] = {}
+        self._initial_sensors_running = bool(initial_sensors_running)
         self.active_preset: str = "full_multimodal"
         self.model_required_mask: int = ALL_CAMS_6 | MODALITY_MASK["imu_raw"] | MODALITY_MASK["local_odom"]
-        self.model_optional_mask: int = MODALITY_MASK["lidar_main"] | MODALITY_MASK["radar_front"] | MODALITY_MASK["gnss_rx"]
+        self.model_optional_mask: int = (
+            MODALITY_MASK["lidar_main"]
+            | MODALITY_MASK["radar_front"]
+            | MODALITY_MASK["gnss_rx"]
+            | MODALITY_MASK["vehicle_can"]
+        )
         self.auto_mode_active: bool = False
         self._event_cb = None
         self._init_default_dag()
+        self._rebuild_presets()
 
     def set_event_callback(self, cb) -> None:
         self._event_cb = cb
@@ -131,23 +147,32 @@ class DagSupervisor:
 
     def _init_default_dag(self) -> None:
         now = time.time()
-        # Tier 0: 10 independent sensors
-        for spec in SENSOR_SPECS:
-            uid = str(spec["id"])
+        run_init = self._initial_sensors_running
+        # Tier 0: all canonical sensors plus any extra sensors in active_specs (e.g. vehicle_can).
+        spec_by_id = {str(s["id"]): s for s in self.active_specs}
+        all_tier0_ids = list(dict.fromkeys([str(b["id"]) for b in SENSOR_SPECS] + list(spec_by_id.keys())))
+        base_by_id = {str(b["id"]): b for b in SENSOR_SPECS}
+        for uid in all_tier0_ids:
+            spec = spec_by_id[uid] if uid in spec_by_id else base_by_id[uid]
+            is_avail = uid in spec_by_id
+            running = bool(run_init and is_avail)
             rec = UnitRecord(
                 unit_id=uid,
                 tier=0,
                 label=str(spec["label"]),
                 kind="sensor",
-                state="HEALTHY",
-                driver_running=True,
-                hub_enabled=bool(spec["default_on"]),
-                started_at=now,
+                state="HEALTHY" if running else "STOPPED",
+                driver_running=running,
+                hub_enabled=bool(spec.get("default_on", True)) if is_avail else False,
+                started_at=now if running else 0.0,
                 last_transition_ts=now,
-                cpu_pct=2.2 if spec["kind"] == "camera" else (4.5 if spec["kind"] == "lidar" else 0.8),
-                rss_mb=48.0 if spec["kind"] == "camera" else (112.0 if spec["kind"] == "lidar" else 22.0),
+                cpu_pct=(2.2 if spec["kind"] == "camera" else (4.5 if spec["kind"] == "lidar" else 0.8)) if running else 0.0,
+                rss_mb=(48.0 if spec["kind"] == "camera" else (112.0 if spec["kind"] == "lidar" else 22.0)) if running else 0.0,
             )
-            rec.append_log(f"Unit online (target {spec['target_fps']:.0f} Hz, loopback DDS)")
+            if running:
+                rec.append_log(f"Unit online (target {spec['target_fps']:.0f} Hz, loopback DDS)")
+            else:
+                rec.append_log("Standby (driver stopped)" if is_avail else "Disabled by sensor profile")
             self.units[uid] = rec
 
         # Tier 1: local_odom
@@ -279,10 +304,142 @@ class DagSupervisor:
             if changed:
                 self._emit_event("unit_state", {"unit_id": unit_id, "state": state, "message": message})
 
+    def _rebuild_presets(self) -> None:
+        avail_ids = [str(s["id"]) for s in self.active_specs]
+        avail_set = set(avail_ids)
+        rebuilt: Dict[str, Dict[str, object]] = {}
+        seen_sets: List[frozenset[str]] = []
+
+        if len(avail_ids) < len(SENSOR_SPECS) and avail_ids:
+            rebuilt["all_available"] = {
+                "id": "all_available",
+                "label": "All Available",
+                "description": f"All {len(avail_ids)} configured sensors",
+                "enabled": list(avail_ids),
+            }
+            seen_sets.append(frozenset(avail_ids))
+
+        for pid, preset in SENSOR_PRESETS.items():
+            filtered = [str(sid) for sid in preset["enabled"] if sid in avail_set]  # type: ignore[union-attr]
+            if not filtered:
+                continue
+            fs = frozenset(filtered)
+            if fs in seen_sets:
+                continue
+            seen_sets.append(fs)
+            rebuilt[pid] = {
+                "id": pid,
+                "label": preset["label"],
+                "description": preset["description"],
+                "enabled": filtered,
+            }
+
+        self.active_presets = rebuilt
+        if self.active_preset not in self.active_presets:
+            self.active_preset = next(iter(self.active_presets.keys()), "custom")
+
+    def reconfigure_sensors(
+        self,
+        available_specs: List[Dict[str, object]],
+        initial_running: Optional[bool] = None,
+    ) -> None:
+        with self._lock:
+            self.active_specs = [dict(s) for s in available_specs]
+            avail_by_id = {str(s["id"]): s for s in self.active_specs}
+            now = time.time()
+            all_ids = list(
+                dict.fromkeys([str(b["id"]) for b in SENSOR_SPECS] + list(avail_by_id.keys()))
+            )
+            for uid in all_ids:
+                u = self.units.get(uid)
+                if u is None and uid in avail_by_id:
+                    spec = avail_by_id[uid]
+                    run = bool(initial_running) if initial_running is not None else False
+                    u = UnitRecord(
+                        unit_id=uid,
+                        tier=0,
+                        label=str(spec["label"]),
+                        kind="sensor",
+                        state="HEALTHY" if run else "STOPPED",
+                        driver_running=run,
+                        hub_enabled=bool(spec.get("default_on", True)),
+                        started_at=now if run else 0.0,
+                        last_transition_ts=now,
+                    )
+                    self.units[uid] = u
+                    continue
+                if u is None:
+                    continue
+                if uid in avail_by_id:
+                    spec = avail_by_id[uid]
+                    u.label = str(spec["label"])
+                    if initial_running is not None:
+                        u.driver_running = bool(initial_running)
+                        u.hub_enabled = bool(spec.get("default_on", True))
+                        u.state = "HEALTHY" if initial_running else "STOPPED"
+                        u.started_at = now if initial_running else 0.0
+                        u.last_transition_ts = now
+                else:
+                    u.driver_running = False
+                    u.hub_enabled = False
+                    u.state = "STOPPED"
+                    u.cpu_pct = 0.0
+                    u.rss_mb = 0.0
+                    u.last_transition_ts = now
+            self._rebuild_presets()
+            self._reconcile_model_health()
+
+    def set_all_sensors_state(self, running: bool) -> None:
+        with self._lock:
+            now = time.time()
+            for spec in self.active_specs:
+                uid = str(spec["id"])
+                u = self.units.get(uid)
+                if u is None:
+                    continue
+                u.driver_running = bool(running)
+                u.state = "HEALTHY" if (running and u.hub_enabled) else ("SOFT_MUTED" if running else "STOPPED")
+                if running:
+                    u.started_at = u.started_at or now
+                    u.cpu_pct = 2.2 if spec["kind"] == "camera" else (4.5 if spec["kind"] == "lidar" else 0.8)
+                    u.rss_mb = 48.0 if spec["kind"] == "camera" else (112.0 if spec["kind"] == "lidar" else 22.0)
+                else:
+                    u.cpu_pct = 0.0
+                    u.rss_mb = 0.0
+                u.last_transition_ts = now
+            self._reconcile_model_health()
+
+    def sync_live_sensor_state(
+        self,
+        sensor_id: str,
+        *,
+        state: str,
+        driver_running: bool,
+        hub_enabled: Optional[bool] = None,
+        note: str = "",
+    ) -> None:
+        with self._lock:
+            u = self.units.get(sensor_id)
+            if u is None:
+                return
+            changed = (u.state != state) or (u.driver_running != driver_running)
+            u.state = state
+            u.driver_running = bool(driver_running)
+            if hub_enabled is not None:
+                u.hub_enabled = bool(hub_enabled)
+            if changed:
+                u.last_transition_ts = time.time()
+                if driver_running and u.started_at == 0.0:
+                    u.started_at = u.last_transition_ts
+                elif not driver_running:
+                    u.started_at = 0.0
+                if note:
+                    u.append_log(note)
+
     def stream_enabled_mask(self) -> int:
         with self._lock:
             mask = 0
-            for spec in SENSOR_SPECS:
+            for spec in self.active_specs:
                 uid = str(spec["id"])
                 u = self.units[uid]
                 if u.driver_running and u.hub_enabled:
@@ -293,7 +450,7 @@ class DagSupervisor:
         drops = simulated_drop_ids or set()
         with self._lock:
             mask = 0
-            for spec in SENSOR_SPECS:
+            for spec in self.active_specs:
                 uid = str(spec["id"])
                 u = self.units[uid]
                 if u.driver_running and u.hub_enabled and u.state == "HEALTHY" and uid not in drops:
@@ -340,7 +497,7 @@ class DagSupervisor:
         with self._lock:
             valid = self.modality_valid_mask()
             missing: List[str] = []
-            for spec in SENSOR_SPECS:
+            for spec in self.active_specs:
                 bit = int(spec["mask_bit"])
                 if (self.model_required_mask & bit) and not (valid & bit):
                     missing.append(str(spec["id"]))
@@ -355,7 +512,7 @@ class DagSupervisor:
         driver_running: Optional[bool] = None,
         force: bool = False,
     ) -> Dict[str, object]:
-        spec = next((s for s in SENSOR_SPECS if s["id"] == sensor_id), None)
+        spec = next((s for s in self.active_specs if s["id"] == sensor_id), None)
         if spec is None:
             raise KeyError(sensor_id)
 
@@ -422,7 +579,7 @@ class DagSupervisor:
             return self.sensor_dict(spec, {})
 
     def apply_preset(self, preset_id: str, force: bool = False) -> List[Dict[str, object]]:
-        preset = SENSOR_PRESETS.get(preset_id)
+        preset = self.active_presets.get(preset_id) or SENSOR_PRESETS.get(preset_id)
         if preset is None:
             raise KeyError(preset_id)
         enabled_set = set(preset["enabled"])  # type: ignore[arg-type]
@@ -430,7 +587,7 @@ class DagSupervisor:
         with self._lock:
             missing_req: List[str] = []
             blockers: List[str] = []
-            for spec in SENSOR_SPECS:
+            for spec in self.active_specs:
                 sid = str(spec["id"])
                 if sid not in enabled_set:
                     if self.model_role_for(sid) == "required":
@@ -462,7 +619,7 @@ class DagSupervisor:
                     blockers=missing_req,
                 )
 
-            for spec in SENSOR_SPECS:
+            for spec in self.active_specs:
                 sid = str(spec["id"])
                 want_on = sid in enabled_set
                 u = self.units[sid]
@@ -486,7 +643,7 @@ class DagSupervisor:
             self.active_preset = preset_id
             self._reconcile_model_health()
             self._emit_event("preset_applied", {"preset_id": preset_id})
-            return [self.sensor_dict(spec, {}) for spec in SENSOR_SPECS]
+            return [self.sensor_dict(spec, {}) for spec in self.active_specs]
 
     def restart_unit(self, unit_id: str, force: bool = False) -> Dict[str, object]:
         with self._lock:
@@ -524,6 +681,8 @@ class DagSupervisor:
             "label": spec["label"],
             "kind": spec["kind"],
             "mask_bit": spec["mask_bit"],
+            "process_id": str(spec.get("process_id", "") or ""),
+            "topic": str(spec.get("topic", "") or ""),
             "unit_state": u.state,
             "driver_running": u.driver_running,
             "hub_enabled": u.hub_enabled,
@@ -543,8 +702,8 @@ class DagSupervisor:
                 "active_preset": self.active_preset,
                 "stream_enabled_mask": self.stream_enabled_mask(),
                 "modality_valid_mask": self.modality_valid_mask(),
-                "sensors": [self.sensor_dict(spec, ov) for spec in SENSOR_SPECS],
-                "presets": list(SENSOR_PRESETS.values()),
+                "sensors": [self.sensor_dict(spec, ov) for spec in self.active_specs],
+                "presets": list(self.active_presets.values()),
             }
 
     def unit_dict(self, u: UnitRecord) -> Dict[str, object]:

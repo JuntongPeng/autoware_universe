@@ -13,6 +13,8 @@
   <arg name="dbw_stage" default="DISCONNECTED" description="DISCONNECTED | STANDBY | ENGAGED (only STANDBY/ENGAGED spawn converter+relay)"/>
   <arg name="enable_aeb" default="true"/>
   <arg name="enable_imu_corrector" default="true"/>
+  <arg name="enable_sensor_hub_node" default="true"/>
+  <arg name="enable_recorder_node" default="true"/>
   <arg name="enable_safety_supervisor_node" default="true"/>
   <arg name="launch_dbw_actuation_path" default="false" description="Set true only when DBW_STANDBY or DBW_ENGAGED"/>
 
@@ -26,6 +28,8 @@
   <arg name="aeb_param_file" default="$(find-pkg-share e2e_bringup)/config/aeb.e2e.param.yaml"/>
   <arg name="mrm_steering_hold_param_file" default="$(find-pkg-share e2e_bringup)/config/mrm_steering_hold.e2e.param.yaml"/>
   <arg name="imu_corrector_param_file" default="$(find-pkg-share e2e_bringup)/config/imu_corrector.e2e.param.yaml"/>
+  <arg name="sensor_hub_param_file" default="$(find-pkg-share e2e_bringup)/config/sensor_hub.e2e.param.yaml"/>
+  <arg name="recorder_param_file" default="$(find-pkg-share e2e_bringup)/config/recorder.e2e.param.yaml"/>
   <arg name="actuation_relay_param_file" default="$(find-pkg-share e2e_bringup)/config/actuation_relay.e2e.param.yaml"/>
   <arg name="aeb_pointcloud_topic" default="/sensing/lidar/top/pointcloud_before_sync"/>
 
@@ -38,6 +42,12 @@
     <param from="$(var imu_corrector_param_file)"/>
     <remap from="input" to="/sensing/imu/imu_raw"/>
     <remap from="output" to="/sensing/imu/imu_data"/>
+  </node>
+
+  <!-- 1b. E2E Sensor Hub (local wheel-IMU odom, anchor soft-sync, POSIX /dev/shm ring) -->
+  <node pkg="e2e_sensor_hub" exec="e2e_sensor_hub_node" name="e2e_sensor_hub" namespace="e2e" output="screen" if="$(var enable_sensor_hub_node)">
+    <param from="$(var sensor_hub_param_file)"/>
+    <param name="lidar_topic" value="$(var aeb_pointcloud_topic)"/>
   </node>
 
   <!-- 2. Trajectory follower (MPC lateral + PID longitudinal @ 33.3 Hz, odom frame) -->
@@ -127,5 +137,10 @@
   <node pkg="e2e_safety_supervisor" exec="e2e_safety_supervisor_node" name="e2e_safety_supervisor" namespace="e2e" output="screen" if="$(var enable_safety_supervisor_node)">
     <param from="$(var vehicle_info_param_file)"/>
     <param name="initial_dbw_stage" value="$(var dbw_stage)"/>
+  </node>
+
+  <!-- 9. E2E MCAP Ring Recorder (dynamic topic discovery + 30s rolling ring + bookmarks) -->
+  <node pkg="e2e_recorder" exec="e2e_recorder_node" name="e2e_recorder" namespace="e2e" output="screen" if="$(var enable_recorder_node)">
+    <param from="$(var recorder_param_file)"/>
   </node>
 </launch>

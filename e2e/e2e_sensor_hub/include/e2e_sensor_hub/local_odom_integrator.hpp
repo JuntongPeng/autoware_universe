@@ -21,6 +21,7 @@ struct OdomIntegratorConfig
   double max_dt_s{0.2};                      // clamp/skip step if gap exceeds max_dt_s
   double max_roll_pitch_rad{0.35};           // bounded roll/pitch clamp in SE(3) mode (~20 deg)
   double accel_lpf_alpha{0.25};              // longitudinal accel low-pass filter weight
+  double wheel_timeout_s{0.5};               // zero velocity if wheel reports stop arriving
   std::size_t ring_capacity{1024};           // 1024 @ 200 Hz = 5.12 s pose history
 };
 

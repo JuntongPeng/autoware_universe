@@ -26,10 +26,19 @@ target_link_libraries(${PROJECT_NAME}_core PUBLIC
 )
 
 if(ament_cmake_FOUND AND rclcpp_FOUND)
+  find_package(std_msgs REQUIRED)
+
   add_executable(${PROJECT_NAME}_node src/recorder_ros_node.cpp)
   target_compile_definitions(${PROJECT_NAME}_node PRIVATE E2E_WITH_ROS2=1)
-  target_link_libraries(${PROJECT_NAME}_node PRIVATE ${PROJECT_NAME}_core)
-  ament_target_dependencies(${PROJECT_NAME}_node rclcpp)
+  target_link_libraries(${PROJECT_NAME}_node ${PROJECT_NAME}_core)
+  ament_target_dependencies(${PROJECT_NAME}_node rclcpp std_msgs)
+
+  if(BUILD_TESTING)
+    enable_testing()
+    add_executable(test_recorder tests/test_recorder.cpp)
+    target_link_libraries(test_recorder PRIVATE ${PROJECT_NAME}_core)
+    add_test(NAME test_recorder COMMAND test_recorder)
+  endif()
 
   install(TARGETS ${PROJECT_NAME}_core ${PROJECT_NAME}_node
     ARCHIVE DESTINATION lib

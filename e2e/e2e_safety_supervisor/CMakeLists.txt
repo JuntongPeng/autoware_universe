@@ -34,12 +34,14 @@ if(ament_cmake_FOUND AND rclcpp_FOUND)
   find_package(geometry_msgs REQUIRED)
   find_package(nav_msgs REQUIRED)
   find_package(radar_msgs REQUIRED)
-  find_package(tier4_system_msgs REQUIRED)
+  find_package(std_msgs REQUIRED)
+  find_package(tier4_system_msgs QUIET)
 
   add_executable(e2e_safety_supervisor_node src/safety_supervisor_ros_node.cpp)
   target_compile_definitions(e2e_safety_supervisor_node PRIVATE E2E_WITH_ROS2)
   target_link_libraries(e2e_safety_supervisor_node e2e_safety_supervisor)
-  ament_target_dependencies(e2e_safety_supervisor_node
+
+  set(SAFETY_ROS_DEPS
     autoware_adapi_v1_msgs
     autoware_control_msgs
     autoware_planning_msgs
@@ -49,9 +51,64 @@ if(ament_cmake_FOUND AND rclcpp_FOUND)
     nav_msgs
     radar_msgs
     rclcpp
-    tier4_system_msgs
+    std_msgs
   )
+
+  # Probe optional Autoware message/service headers so this package compiles cleanly
+  # on both older Autoware Humble installs and newer autoware_universe checkouts.
+  find_file(E2E_HAS_CONTROL_MODE_SRV
+    NAMES autoware_vehicle_msgs/srv/control_mode_command.hpp
+    PATHS ${autoware_vehicle_msgs_INCLUDE_DIRS}
+    NO_DEFAULT_PATH)
+  if(E2E_HAS_CONTROL_MODE_SRV)
+    target_compile_definitions(e2e_safety_supervisor_node PRIVATE E2E_WITH_CONTROL_MODE_SRV=1)
+  endif()
+
+  if(tier4_system_msgs_FOUND)
+    list(APPEND SAFETY_ROS_DEPS tier4_system_msgs)
+    find_file(E2E_HAS_GATE_SRC_MSG
+      NAMES tier4_system_msgs/msg/command_source_status.hpp
+      PATHS ${tier4_system_msgs_INCLUDE_DIRS}
+      NO_DEFAULT_PATH)
+    find_file(E2E_HAS_GATE_SRC_SRV
+      NAMES tier4_system_msgs/srv/change_command_source.hpp
+      PATHS ${tier4_system_msgs_INCLUDE_DIRS}
+      NO_DEFAULT_PATH)
+    find_file(E2E_HAS_GATE_FLT_SRV
+      NAMES tier4_system_msgs/srv/change_command_filter.hpp
+      PATHS ${tier4_system_msgs_INCLUDE_DIRS}
+      NO_DEFAULT_PATH)
+    if(E2E_HAS_GATE_SRC_MSG AND E2E_HAS_GATE_SRC_SRV AND E2E_HAS_GATE_FLT_SRV)
+      target_compile_definitions(e2e_safety_supervisor_node PRIVATE E2E_WITH_CONTROL_GATE_MSGS=1)
+    endif()
+
+    find_file(E2E_HAS_IN_LANE_STOP_MSG
+      NAMES tier4_system_msgs/msg/in_lane_stop_trigger.hpp
+      PATHS ${tier4_system_msgs_INCLUDE_DIRS}
+      NO_DEFAULT_PATH)
+    if(E2E_HAS_IN_LANE_STOP_MSG)
+      target_compile_definitions(e2e_safety_supervisor_node PRIVATE E2E_WITH_IN_LANE_STOP_MSGS=1)
+    endif()
+
+    find_file(E2E_HAS_RELAY_SRV
+      NAMES tier4_system_msgs/srv/change_topic_relay_control.hpp
+      PATHS ${tier4_system_msgs_INCLUDE_DIRS}
+      NO_DEFAULT_PATH)
+    if(E2E_HAS_RELAY_SRV)
+      target_compile_definitions(e2e_safety_supervisor_node PRIVATE E2E_WITH_RELAY_MSGS=1)
+    endif()
+  endif()
+
+  ament_target_dependencies(e2e_safety_supervisor_node ${SAFETY_ROS_DEPS})
   target_compile_options(e2e_safety_supervisor_node PRIVATE -Wall -Wextra -Werror)
+
+  if(BUILD_TESTING)
+    enable_testing()
+    add_executable(test_safety_supervisor tests/test_safety_supervisor.cpp)
+    target_link_libraries(test_safety_supervisor PRIVATE e2e_safety_supervisor)
+    target_compile_options(test_safety_supervisor PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME test_safety_supervisor COMMAND test_safety_supervisor)
+  endif()
 
   install(TARGETS e2e_safety_supervisor e2e_safety_supervisor_node
     ARCHIVE DESTINATION lib

@@ -4,17 +4,16 @@
             xsi:schemaLocation="https://cdds.io/config https://raw.githubusercontent.com/eclipse-cyclonedds/cyclonedds/master/etc/cyclonedds.xsd">
   <Domain id="any">
     <General>
-      <!-- Pin ROS 2 DDS strictly to loopback so LAN E2E inference traffic and
-           discovery storms never stall the 33 Hz vehicle control loop. -->
-      <Interfaces>
-        <NetworkInterface name="lo" priority="default" multicast="default"/>
-      </Interfaces>
+      <!-- Note: Do NOT declare <NetworkInterface name="lo"/> here because
+           ROS_LOCALHOST_ONLY=1 in ROS 2 Humble injects "lo" automatically and
+           CycloneDDS aborts with "the same interface may not be selected twice". -->
       <AllowMulticast>false</AllowMulticast>
-      <EnableMulticastLoopback>true</EnableMulticastLoopback>
       <MaxMessageSize>65500B</MaxMessageSize>
     </General>
     <Internal>
-      <SocketReceiveBufferSize min="10MB"/>
+      <!-- Avoid min="10MB" which aborts domain creation when net.core.rmem_max
+           is at the Linux default (212992 bytes). -->
+      <SocketReceiveBufferSize max="10MB"/>
       <Watermarks>
         <WhcHigh>500kB</WhcHigh>
       </Watermarks>

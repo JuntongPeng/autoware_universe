@@ -1,0 +1,16 @@
+/**:
+  ros__parameters:
+    bag_dir: "/tmp/e2e_bags"
+    mode: "SHADOW_RING"            # IDLE | MANUAL | SHADOW_CONTINUOUS | SHADOW_RING
+    profile: "training_full"       # minimal_shadow | training_full | debug_raw
+    session_id: "data_collection"
+    vehicle_id: "test_car_01"
+
+    ring_duration_s: 30.0
+    pre_roll_s: 15.0
+    post_roll_s: 10.0
+    max_clip_s: 60.0
+
+    command_topic: "/e2e/recorder/command"
+    status_topic: "/e2e/recorder/status"
+    bookmark_topic: "/e2e/bookmarks"

@@ -1,0 +1,52 @@
+/**:
+  ros__parameters:
+    shm_name: "/e2e_obs_ring"
+    base_frame_id: "base_link"
+    odom_frame_id: "odom"
+
+    # Local wheel-IMU odometry integrator (NDT-free, standstill gyro bias tracker)
+    use_se3_odom: false
+    wheel_timeout_s: 0.5
+
+    # Anchor-based multi-modal soft sync
+    anchor_mode: "AUTO"          # AUTO | LIDAR_MAIN | CAM_FRONT | FIXED_TIMER
+    clock_domain: "UNIX_EPOCH"   # UNIX_EPOCH | MONOTONIC_HOST | SENSOR_HW_OFFSET
+    max_skew_wait_ms: 15
+    emit_timer_ms: 10
+
+    # Outputs
+    publish_odom: true
+    publish_accel: true
+    publish_tf: true
+    publish_status: true
+    status_hz: 5.0
+
+    # Input topics
+    imu_topic: "/sensing/imu/imu_data"
+    velocity_report_topic: "/vehicle/status/velocity_status"
+    twist_topic: "/sensing/vehicle_velocity_converter/twist_with_covariance"
+    lidar_topic: "/sensing/lidar/top/pointcloud_before_sync"
+    radar_topic: "/sensing/radar/front_center/tracks"
+    gnss_goal_topic: "/e2e/gnss_goal_odom"
+    camera_compressed: false
+    camera_topics:
+      - "/sensing/camera/CAM_FRONT/image_raw"
+      - "/sensing/camera/CAM_BACK/image_raw"
+      - "/sensing/camera/CAM_FRONT_LEFT/image_raw"
+      - "/sensing/camera/CAM_BACK_LEFT/image_raw"
+      - "/sensing/camera/CAM_FRONT_RIGHT/image_raw"
+      - "/sensing/camera/CAM_BACK_RIGHT/image_raw"
+    camera_info_topics:
+      - "/sensing/camera/CAM_FRONT/camera_info"
+      - "/sensing/camera/CAM_BACK/camera_info"
+      - "/sensing/camera/CAM_FRONT_LEFT/camera_info"
+      - "/sensing/camera/CAM_BACK_LEFT/camera_info"
+      - "/sensing/camera/CAM_FRONT_RIGHT/camera_info"
+      - "/sensing/camera/CAM_BACK_RIGHT/camera_info"
+
+    # Output / control topics
+    odom_topic: "/localization/kinematic_state"
+    accel_topic: "/localization/acceleration"
+    status_topic: "/e2e/sensor_hub/status"
+    stream_mask_topic: "/e2e/sensor_hub/stream_enabled_mask"
+    nav_command_topic: "/e2e/nav_command"

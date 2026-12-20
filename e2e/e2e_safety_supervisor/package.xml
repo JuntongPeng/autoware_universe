@@ -19,6 +19,7 @@
   <depend>nav_msgs</depend>
   <depend>radar_msgs</depend>
   <depend>rclcpp</depend>
+  <depend>std_msgs</depend>
   <depend>tier4_system_msgs</depend>
   <depend>zlib</depend>
 

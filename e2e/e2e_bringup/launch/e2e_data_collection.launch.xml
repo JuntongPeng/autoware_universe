@@ -1,0 +1,50 @@
+<?xml version="1.0"?>
+<launch>
+  <!--
+    Model-free, actuation-free E2E data collection bringup.
+    Launches e2e_sensor_hub_node + e2e_recorder_node + e2e_safety_supervisor_node
+    (locked to DBW_DISCONNECTED so zero CAN TX / vehicle actuation occurs).
+
+    Usage:
+      ros2 launch e2e_bringup e2e_data_collection.launch.xml \
+        bag_dir:=/home/dev/juntong_ws/autoware_universe/e2e/bags \
+        recorder_mode:=SHADOW_RING \
+        recorder_profile:=training_full
+  -->
+  <arg name="bag_dir" default="/tmp/e2e_bags"/>
+  <arg name="recorder_mode" default="SHADOW_RING" description="IDLE | MANUAL | SHADOW_CONTINUOUS | SHADOW_RING"/>
+  <arg name="recorder_profile" default="training_full" description="minimal_shadow | training_full | debug_raw"/>
+  <arg name="session_id" default="data_collection"/>
+  <arg name="vehicle_id" default="test_car_01"/>
+  <arg name="lidar_topic" default="/sensing/lidar/top/pointcloud_before_sync"/>
+  <arg name="camera_compressed" default="false"/>
+  <arg name="enable_safety_supervisor" default="true"/>
+  <arg name="sensor_hub_param_file" default="$(find-pkg-share e2e_bringup)/config/sensor_hub.e2e.param.yaml"/>
+  <arg name="recorder_param_file" default="$(find-pkg-share e2e_bringup)/config/recorder.e2e.param.yaml"/>
+
+  <!-- Keep Host ECU DDS strictly on loopback -->
+  <set_env name="ROS_LOCALHOST_ONLY" value="1"/>
+  <set_env name="CYCLONEDDS_URI" value="file://$(find-pkg-share e2e_bringup)/config/cyclonedds_localhost.xml"/>
+
+  <!-- 1. Sensor Hub: local wheel-IMU odom, anchor soft-sync, /dev/shm ring, status JSON -->
+  <node pkg="e2e_sensor_hub" exec="e2e_sensor_hub_node" name="e2e_sensor_hub" namespace="e2e" output="screen">
+    <param from="$(var sensor_hub_param_file)"/>
+    <param name="lidar_topic" value="$(var lidar_topic)"/>
+    <param name="camera_compressed" value="$(var camera_compressed)"/>
+  </node>
+
+  <!-- 2. Dynamic-topic MCAP v0 Recorder (30s rolling ring + continuous + bookmarks) -->
+  <node pkg="e2e_recorder" exec="e2e_recorder_node" name="e2e_recorder" namespace="e2e" output="screen">
+    <param from="$(var recorder_param_file)"/>
+    <param name="bag_dir" value="$(var bag_dir)"/>
+    <param name="mode" value="$(var recorder_mode)"/>
+    <param name="profile" value="$(var recorder_profile)"/>
+    <param name="session_id" value="$(var session_id)"/>
+    <param name="vehicle_id" value="$(var vehicle_id)"/>
+  </node>
+
+  <!-- 3. Safety Supervisor in read-only DISCONNECTED stage (status/monitor only, zero actuation) -->
+  <node pkg="e2e_safety_supervisor" exec="e2e_safety_supervisor_node" name="e2e_safety_supervisor" namespace="e2e" output="screen" if="$(var enable_safety_supervisor)">
+    <param name="initial_dbw_stage" value="DISCONNECTED"/>
+  </node>
+</launch>

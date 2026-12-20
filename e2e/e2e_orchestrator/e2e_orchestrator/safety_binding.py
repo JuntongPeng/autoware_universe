@@ -367,19 +367,32 @@ class SafetyBinding:
         self._py: Optional[_PythonSafetyFallback] = None
         self._mrm_reason_override = ""
 
-        p = Path(lib_path)
-        if p.exists():
-            try:
-                lib = ctypes.CDLL(str(p))
-                self._configure_ctypes(lib)
-                handle = lib.e2e_sup_create()
-                if handle:
-                    self._lib = lib
-                    self._handle = handle
-                    self.backend = f"ctypes:{p}"
-            except Exception:
-                self._lib = None
-                self._handle = None
+        e2e_root = Path(__file__).resolve().parent.parent.parent
+        candidates = [
+            Path(lib_path),
+            e2e_root / "build" / "lib" / "libe2e_safety_supervisor.so",
+            e2e_root / "build" / "e2e_safety_supervisor" / "libe2e_safety_supervisor.so",
+            e2e_root / "install" / "e2e_safety_supervisor" / "lib" / "libe2e_safety_supervisor.so",
+        ]
+        seen = set()
+        for p in candidates:
+            key = str(p)
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.exists():
+                try:
+                    lib = ctypes.CDLL(str(p))
+                    self._configure_ctypes(lib)
+                    handle = lib.e2e_sup_create()
+                    if handle:
+                        self._lib = lib
+                        self._handle = handle
+                        self.backend = f"ctypes:{p}"
+                        break
+                except Exception:
+                    self._lib = None
+                    self._handle = None
 
         if self._handle is None:
             self._py = _PythonSafetyFallback()

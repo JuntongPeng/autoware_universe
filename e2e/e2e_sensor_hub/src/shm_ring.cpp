@@ -108,6 +108,17 @@ bool ShmObservationRing::open(const ShmRingOptions & options, std::string * erro
       return false;
     }
     new (layout_) ShmRingLayout();
+  } else if (options_.create) {
+    // Recover any slots left in WRITING state by a previously crashed writer process.
+    for (std::size_t i = 0; i < kShmSlotCount; ++i) {
+      ShmSlot & slot = layout_->slots[i];
+      if (slot.state.load(std::memory_order_acquire) ==
+          static_cast<uint32_t>(ShmSlotState::WRITING)) {
+        slot.reader_refcount.store(0U, std::memory_order_release);
+        slot.lease_deadline_ns.store(0ULL, std::memory_order_release);
+        slot.state.store(static_cast<uint32_t>(ShmSlotState::FREE), std::memory_order_release);
+      }
+    }
   }
   write_cursor_ = static_cast<std::size_t>(
     layout_->header.write_seq.load(std::memory_order_acquire) % kShmSlotCount);

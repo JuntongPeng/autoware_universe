@@ -23,9 +23,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .agent_client import AgentClient
-from .dag_supervisor import ConflictError, DagSupervisor, SENSOR_SPECS
+from .dag_supervisor import ConflictError, DagSupervisor
 from .hil_simulator import HilSimulator
+from .process_manager import BUILDABLE_PACKAGES, ProcessManager
 from .recorder_engine import RecorderEngine, REC_MODE_CODE
+from .ros_bridge import Ros2Bridge
+from .sensor_config import load_sensor_config, save_sensor_config
 from .safety_binding import (
     DEFAULT_LIB_PATH,
     GATE_IN_LANE_STOP,
@@ -70,6 +73,13 @@ class SensorPatchReq(BaseModel):
     force: bool = False
 
 
+class SensorConfigPatchReq(BaseModel):
+    profile_name: Optional[str] = None
+    viewport: Optional[Dict[str, Any]] = None
+    sensors: Optional[Any] = None
+    save: bool = True
+
+
 class ForceReq(BaseModel):
     force: bool = False
 
@@ -92,6 +102,11 @@ class RecorderStartReq(BaseModel):
     mode: str = "SHADOW_RING"
     profile: str = "minimal_shadow"
     tags: List[str] = []
+    topics: Optional[List[str]] = None
+
+
+class RecorderTopicsReq(BaseModel):
+    topics: List[str]
 
 
 class BookmarkReq(BaseModel):
@@ -125,6 +140,33 @@ class FaultReq(BaseModel):
     fault: str
 
 
+class SystemModeReq(BaseModel):
+    mode: str
+
+
+class SystemDetachReq(BaseModel):
+    detach_on_exit: bool
+
+
+class SystemBuildReq(BaseModel):
+    packages: Optional[List[str]] = None
+
+
+class ProcessActionReq(BaseModel):
+    params: Optional[Dict[str, Any]] = None
+
+
+class VimbaxFeaturesReq(BaseModel):
+    ExposureAuto: Optional[str] = None
+    ExposureTimeAbs: Optional[float] = None
+    GainAuto: Optional[str] = None
+    Gain: Optional[float] = None
+    BalanceWhiteAuto: Optional[str] = None
+    AcquisitionFrameRateAbs: Optional[float] = None
+    PixelFormat: Optional[str] = None
+    StreamBytesPerSecond: Optional[int] = None
+
+
 class OrchestratorRuntime:
     """Owns background simulation/safety/telemetry loop and connected WS clients."""
 
@@ -134,12 +176,35 @@ class OrchestratorRuntime:
         agent_url: str = "http://127.0.0.1:8420",
         bag_dir: str = "/tmp/e2e_bags",
         safety_lib_path: str = DEFAULT_LIB_PATH,
+        mode: str = "hil",
+        lidar_topic: str = "/sensing/lidar/top/pointcloud_before_sync",
+        camera_compressed: bool = False,
+        sensor_config: Optional[str] = None,
     ) -> None:
-        self.dag = DagSupervisor()
+        self.mode = mode if mode in ("hil", "ros2") else "hil"
+        self.lidar_topic = lidar_topic
+        self.camera_compressed = camera_compressed
+        self.sensor_cfg = load_sensor_config(sensor_config)
+        self.dag = DagSupervisor(
+            available_specs=self.sensor_cfg.enabled_specs(),
+            initial_sensors_running=(self.mode == "hil"),
+        )
         self.safety = SafetyBinding(safety_lib_path)
         self.recorder = RecorderEngine(bag_dir=bag_dir)
+        self.recorder_profile: str = "training_full"
+        self.recorder_custom_topics: List[str] = []
         self.agent = AgentClient(default_agent_url=agent_url)
         self.sim = HilSimulator()
+        self.proc_mgr = ProcessManager(bag_dir=bag_dir, sensor_config=self.sensor_cfg)
+        self.ros_bridge: Optional[Ros2Bridge] = (
+            Ros2Bridge(
+                lidar_topic=lidar_topic,
+                camera_compressed=camera_compressed,
+                sensor_config=self.sensor_cfg,
+            )
+            if self.mode == "ros2"
+            else None
+        )
 
         self.telemetry_clients: Set[WebSocket] = set()
         self.bev_clients: Set[WebSocket] = set()
@@ -240,8 +305,174 @@ class OrchestratorRuntime:
 
     async def start(self) -> None:
         self._event_loop = asyncio.get_running_loop()
-        # Keep model session warm-ready? Default starts STOPPED until user spins up
+        if self.ros_bridge is not None:
+            self.ros_bridge.start()
+            self.dag.append_log("e2e_sensor_hub", "Live ROS 2 bridge attached (--mode ros2)")
+            self._reconcile_ros2_sensors()
         self._bg_task = asyncio.create_task(self._tick_loop())
+
+    def set_mode(self, target_mode: str) -> str:
+        target = target_mode.lower().strip()
+        if target not in ("hil", "ros2"):
+            raise ValueError(f"Invalid mode '{target_mode}'. Expected 'hil' or 'ros2'.")
+        if target == self.mode:
+            return self.mode
+        if target == "ros2":
+            if self.ros_bridge is None:
+                self.ros_bridge = Ros2Bridge(
+                    lidar_topic=self.lidar_topic,
+                    camera_compressed=self.camera_compressed,
+                    sensor_config=self.sensor_cfg,
+                )
+            self.ros_bridge.start()
+            self.mode = "ros2"
+            self._reconcile_ros2_sensors()
+            self.dag.append_log("e2e_sensor_hub", "Switched runtime mode -> ROS 2 Live")
+        else:
+            if self.ros_bridge is not None:
+                self.ros_bridge.stop()
+                self.ros_bridge = None
+            self.mode = "hil"
+            self.dag.set_all_sensors_state(True)
+            self.dag.set_unit_state("local_odom", "HEALTHY", "HIL local odom resumed", running=True)
+            self.dag.set_unit_state("e2e_sensor_hub", "HEALTHY", "HIL sensor hub resumed", running=True)
+            self.dag.append_log("e2e_sensor_hub", "Switched runtime mode -> HIL Simulation")
+        self.emit_event("system_mode", {"mode": self.mode})
+        return self.mode
+
+    def _sync_sensor_process(self, sensor_id: str, want_running: bool) -> Optional[str]:
+        """Start or stop the real driver subprocess backing a sensor in ROS 2 mode."""
+        if self.mode != "ros2":
+            return None
+        s2p = self.sensor_cfg.sensor_to_process()
+        proc_id = s2p.get(sensor_id)
+        if not proc_id:
+            return None
+        if want_running:
+            self.proc_mgr.start_process(proc_id)
+            return proc_id
+        # Refcount shared drivers (e.g. imu_raw and gnss_rx both backed by novatel_oem7).
+        peers = self.sensor_cfg.process_to_sensors().get(proc_id, [])
+        still_needed = False
+        for peer_id in peers:
+            if peer_id == sensor_id:
+                continue
+            u = self.dag.units.get(peer_id)
+            if u is not None and u.driver_running and u.hub_enabled:
+                still_needed = True
+                break
+        if not still_needed:
+            self.proc_mgr.stop_process(proc_id)
+        return proc_id
+
+    def _reconcile_ros2_sensors(
+        self,
+        ros_live: Optional[Dict[str, bool]] = None,
+        ros_snap: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Dict[str, float]]:
+        """Update DAG unit states and telemetry overrides from live ROS 2 + ProcessManager."""
+        if ros_live is None:
+            ros_live = self.ros_bridge.node_liveness() if self.ros_bridge is not None else {}
+        if ros_snap is None:
+            ros_snap = self.ros_bridge.snapshot_state() if self.ros_bridge is not None else {}
+        hub_live = ros_snap.get("sensor_hub") if ros_live.get("sensor_hub") else None
+        hub_streams = hub_live["streams"] if (hub_live and isinstance(hub_live.get("streams"), dict)) else {}
+        direct_sensors = ros_snap.get("direct_sensors") if isinstance(ros_snap.get("direct_sensors"), dict) else {}
+        s2p = self.sensor_cfg.sensor_to_process()
+
+        # Reflect real liveness of hub/odom in ROS 2 mode so DAG guards never falsely block on HIL stubs.
+        odom_ok = bool(ros_live.get("odom") or (hub_live and hub_live.get("odom_has_sample")))
+        hub_ok = bool(ros_live.get("sensor_hub"))
+        self.dag.sync_live_sensor_state(
+            "local_odom",
+            state="HEALTHY" if odom_ok else "STOPPED",
+            driver_running=odom_ok,
+        )
+        hub_proc = self.proc_mgr.processes.get("e2e_sensor_hub")
+        hub_running = bool(hub_ok or (hub_proc and hub_proc.state in ("RUNNING", "STARTING")))
+        self.dag.sync_live_sensor_state(
+            "e2e_sensor_hub",
+            state="HEALTHY" if hub_ok else ("STARTING" if hub_running else "STOPPED"),
+            driver_running=hub_running,
+        )
+
+        ov: Dict[str, Dict[str, float]] = {}
+        for spec in self.dag.active_specs:
+            sid = str(spec["id"])
+            u = self.dag.units[sid]
+            h_row = hub_streams.get(sid) or {}
+            d_row = direct_sensors.get(sid) or {}
+            h_fps = float(h_row.get("fps", 0.0))
+            d_fps = float(d_row.get("fps", 0.0))
+
+            if h_fps > 0.0:
+                ov[sid] = dict(h_row)
+                fps = h_fps
+            elif d_fps > 0.0:
+                ov[sid] = dict(d_row)
+                fps = d_fps
+            else:
+                ov[sid] = {
+                    "fps": 0.0,
+                    "drop_pct": float(h_row.get("drop_pct", 0.0)),
+                    "skew_ms": float(h_row.get("skew_ms", 0.0)),
+                    "last_stamp_ns": 0,
+                }
+                fps = 0.0
+
+            proc_id = s2p.get(sid, "")
+            proc_st = self.proc_mgr.processes.get(proc_id) if proc_id else None
+            proc_state = proc_st.state if proc_st is not None else "STOPPED"
+
+            if fps > 0.0:
+                live_state = "HEALTHY" if u.hub_enabled else "SOFT_MUTED"
+                self.dag.sync_live_sensor_state(
+                    sid,
+                    state=live_state,
+                    driver_running=True,
+                    note=f"Live topic active ({fps:.1f} Hz)",
+                )
+            elif proc_state in ("RUNNING", "STARTING"):
+                self.dag.sync_live_sensor_state(
+                    sid,
+                    state="STARTING",
+                    driver_running=True,
+                    note=f"Driver {proc_id} {proc_state} (waiting for messages)",
+                )
+            elif proc_state == "FAILED":
+                self.dag.sync_live_sensor_state(
+                    sid,
+                    state="FAILED",
+                    driver_running=False,
+                    note=f"Driver {proc_id} FAILED (rc={proc_st.exit_code if proc_st else '?'})",
+                )
+            else:
+                self.dag.sync_live_sensor_state(
+                    sid,
+                    state="STOPPED",
+                    driver_running=False,
+                )
+
+        self._last_sensor_override = ov
+        return ov
+
+    def _apply_sensor_config_live(self, *, restart_bridge: bool = True) -> None:
+        self.dag.reconfigure_sensors(
+            self.sensor_cfg.enabled_specs(),
+            initial_running=True if self.mode == "hil" else None,
+        )
+        self.proc_mgr.set_sensor_config(self.sensor_cfg)
+        if self.mode == "ros2" and restart_bridge:
+            if self.ros_bridge is not None:
+                self.ros_bridge.stop()
+            self.ros_bridge = Ros2Bridge(
+                lidar_topic=self.lidar_topic,
+                camera_compressed=self.camera_compressed,
+                sensor_config=self.sensor_cfg,
+            )
+            self.ros_bridge.start()
+            self._reconcile_ros2_sensors()
+        self.emit_event("sensor_config_updated", self.sensor_cfg.to_dict())
 
     async def stop(self) -> None:
         if self._bg_task is not None:
@@ -250,6 +481,9 @@ class OrchestratorRuntime:
                 await self._bg_task
             except asyncio.CancelledError:
                 pass
+        if self.ros_bridge is not None:
+            self.ros_bridge.stop()
+        self.proc_mgr.shutdown()
         self.agent.stop_session(force=True)
         self.safety.close()
 
@@ -378,19 +612,58 @@ class OrchestratorRuntime:
                 snap = bundle["snap"]
                 self._seq += 1
 
-                # Refresh sensor live pills
-                ov: Dict[str, Dict[str, float]] = {}
-                for spec in SENSOR_SPECS:
-                    sid = str(spec["id"])
-                    u = self.dag.units[sid]
-                    active = u.driver_running and u.hub_enabled and u.state == "HEALTHY"
-                    ov[sid] = {
-                        "fps": float(spec["target_fps"]) * (0.98 + 0.02 * ((tick % 5) / 4.0)) if active else 0.0,
-                        "drop_pct": 0.0 if active else 0.0,
-                        "skew_ms": 4.0 + (tick % 6) if active else 0.0,
-                        "last_stamp_ns": now_ns if active else 0,
-                    }
-                self._last_sensor_override = ov
+                # Refresh sensor live pills (real ROS 2 + direct topic FPS + ProcessManager in ros2 mode)
+                ros_live = self.ros_bridge.node_liveness() if self.ros_bridge is not None else {}
+                ros_snap = self.ros_bridge.snapshot_state() if self.ros_bridge is not None else {}
+                hub_live = ros_snap.get("sensor_hub") if ros_live.get("sensor_hub") else None
+                if self.mode == "ros2":
+                    ov = self._reconcile_ros2_sensors(ros_live=ros_live, ros_snap=ros_snap)
+                else:
+                    ov = {}
+                    for spec in self.dag.active_specs:
+                        sid = str(spec["id"])
+                        u = self.dag.units[sid]
+                        active = u.driver_running and u.hub_enabled and u.state == "HEALTHY"
+                        ov[sid] = {
+                            "fps": float(spec["target_fps"]) * (0.98 + 0.02 * ((tick % 5) / 4.0)) if active else 0.0,
+                            "drop_pct": 0.0,
+                            "skew_ms": 4.0 + (tick % 6) if active else 0.0,
+                            "last_stamp_ns": now_ns if active else 0,
+                        }
+                    self._last_sensor_override = ov
+
+                # Override displayed ego/CAN/recorder/supervisor telemetry when live ROS 2 topics are fresh.
+                can_live = bool(ros_live.get("vehicle_can"))
+                odom_live = bool(ros_live.get("odom"))
+                if self.mode == "ros2":
+                    tel_x = float(ros_snap["x"]) if odom_live else 0.0
+                    tel_y = float(ros_snap["y"]) if odom_live else 0.0
+                    tel_yaw = float(ros_snap["yaw"]) if odom_live else 0.0
+                    tel_vx = float(ros_snap["vx"]) if odom_live else (float(ros_snap.get("can_vx", 0.0)) if can_live else 0.0)
+                    tel_ax = float(ros_snap["ax"]) if odom_live else 0.0
+                    tel_yr = float(ros_snap["yaw_rate"]) if odom_live else 0.0
+                    tel_steer = float(ros_snap.get("steer_rad", 0.0)) if can_live else 0.0
+                    tel_brake = float(ros_snap.get("brake_pct", 0.0)) if can_live else 0.0
+                    tel_throttle = float(ros_snap.get("throttle_pct", 0.0)) if can_live else 0.0
+                    can_override_flag = 4 if (can_live and ros_snap.get("can_override")) else 0
+                else:
+                    tel_x = float(sim_st["x"])
+                    tel_y = float(sim_st["y"])
+                    tel_yaw = float(sim_st["yaw"])
+                    tel_vx = float(sim_st["vx"])
+                    tel_ax = float(sim_st["ax"])
+                    tel_yr = float(sim_st["yaw_rate"])
+                    tel_steer = float(sim_st["steer_rad"])
+                    tel_brake = float(sim_st["brake_pct"])
+                    tel_throttle = float(sim_st["throttle_pct"])
+                    can_override_flag = 0
+                sup_live = ros_snap.get("supervisor") if ros_live.get("supervisor") else None
+                rec_live = ros_snap.get("recorder") if ros_live.get("recorder") else None
+                tel_gear = (
+                    _gear_ui_code(int(sup_live["gear_cmd"]))
+                    if sup_live
+                    else (int(ros_snap.get("can_gear", 0)) if (self.mode == "ros2" and can_live) else _gear_ui_code(int(snap["gear_cmd"])))
+                )
 
                 # Broadcast 20 Hz binary telemetry
                 if self.telemetry_clients:
@@ -410,20 +683,23 @@ class OrchestratorRuntime:
                     frames = [
                         pack_ego_dbw(
                             self._seq, now_ns,
-                            x=float(sim_st["x"]), y=float(sim_st["y"]), yaw=float(sim_st["yaw"]),
-                            vx=float(sim_st["vx"]), ax=float(sim_st["ax"]), steer_rad=float(sim_st["steer_rad"]),
-                            brake_pct=float(sim_st["brake_pct"]), throttle_pct=float(sim_st["throttle_pct"]),
-                            dbw_stage=int(snap["stage_code"]), supervisor_state=int(snap["supervisor_state_code"]),
-                            gear=_gear_ui_code(int(snap["gear_cmd"])), mrm_profile=int(snap["mrm_profile_code"]),
-                            aeb_ttc_s=float(sim_st["aeb_ttc_s"]), radar_ttc_s=float(sim_st["radar_ttc_s"]),
-                            override_flags=self._override_flags | (4 if snap["override_latched"] else 0),
+                            x=tel_x, y=tel_y, yaw=tel_yaw,
+                            vx=tel_vx, ax=tel_ax, steer_rad=tel_steer,
+                            brake_pct=tel_brake, throttle_pct=tel_throttle,
+                            dbw_stage=int(sup_live["stage_code"]) if sup_live else int(snap["stage_code"]),
+                            supervisor_state=int(sup_live["supervisor_state_code"]) if sup_live else int(snap["supervisor_state_code"]),
+                            gear=tel_gear,
+                            mrm_profile=int(sup_live["mrm_profile_code"]) if sup_live else int(snap["mrm_profile_code"]),
+                            aeb_ttc_s=float(sim_st["aeb_ttc_s"]),
+                            radar_ttc_s=float(sup_live["radar_ttc_s"]) if sup_live else float(sim_st["radar_ttc_s"]),
+                            override_flags=self._override_flags | can_override_flag | (4 if (sup_live["override_latched"] if sup_live else snap["override_latched"]) else 0),
                             capture_age_ms=float(snap["last_traj_age_ms"]) if snap["last_traj_age_ms"] < 5000 else 0.0,
-                            yaw_rate=float(sim_st["yaw_rate"]),
+                            yaw_rate=tel_yr,
                         ),
                         pack_sensor_sync(
                             self._seq, now_ns,
-                            int(sensors_payload["stream_enabled_mask"]),
-                            int(sensors_payload["modality_valid_mask"]),
+                            int(hub_live["stream_enabled_mask"]) if hub_live else int(sensors_payload["stream_enabled_mask"]),
+                            int(hub_live["modality_valid_mask"]) if hub_live else int(sensors_payload["modality_valid_mask"]),
                             sensors_payload["sensors"],  # type: ignore[arg-type]
                         ),
                         pack_trajectory(
@@ -445,13 +721,13 @@ class OrchestratorRuntime:
                         ),
                         pack_recorder_device(
                             self._seq, now_ns,
-                            write_mbps=self.recorder.write_mbps(),
-                            free_gb=free_gb,
-                            ring_fill_pct=self.recorder.ring_fill_pct(),
+                            write_mbps=float(rec_live["write_rate_mb_s"]) if rec_live else self.recorder.write_mbps(),
+                            free_gb=float(rec_live["disk_free_gb"]) if rec_live else free_gb,
+                            ring_fill_pct=float(rec_live["ring_fill_pct"]) if rec_live else self.recorder.ring_fill_pct(),
                             gpu_vram_pct=32.0 if sess else 4.0,
-                            rec_mode=REC_MODE_CODE.get(self.recorder.mode, 0),
-                            recording=self.recorder.recording,
-                            disk_level=disk_code,
+                            rec_mode=REC_MODE_CODE.get(str(rec_live["mode"]) if rec_live else self.recorder.mode, 0),
+                            recording=bool(rec_live["recording"]) if rec_live else self.recorder.recording,
+                            disk_level={"OK": 0, "WARN_LOW": 1, "DOWNGRADE_ONLY": 2, "HARD_STOP": 3}.get(str(rec_live["disk_health"]), disk_code) if rec_live else disk_code,
                             link_state=1 if (sess and sess.is_remote and not sess.lease_lost) else (2 if sess and sess.lease_lost else 0),
                             link_mbps=2500 if (sess and sess.is_remote) else 0,
                             ptp_offset_us=14,
@@ -469,10 +745,18 @@ class OrchestratorRuntime:
 
                 # Broadcast 10 Hz BEV pointcloud/radar/trail on separate WS
                 if self.bev_clients and (tick % 2 == 0):
+                    if self.mode == "ros2":
+                        bev_lidar = ros_snap.get("lidar_pts") or []
+                        bev_radar = ros_snap.get("radar_targets") or []
+                        bev_trail = ros_snap.get("trail_xy") or []
+                    else:
+                        bev_lidar = self.sim.generate_lidar_ego()
+                        bev_radar = sim_st["radar_targets"]
+                        bev_trail = sim_st["trail_xy"]
                     bev_frames = [
-                        pack_bev_lidar(self._seq, now_ns, self.sim.generate_lidar_ego()),
-                        pack_bev_radar(self._seq, now_ns, sim_st["radar_targets"]),  # type: ignore[arg-type]
-                        pack_bev_trail(self._seq, now_ns, sim_st["trail_xy"]),  # type: ignore[arg-type]
+                        pack_bev_lidar(self._seq, now_ns, bev_lidar),  # type: ignore[arg-type]
+                        pack_bev_radar(self._seq, now_ns, bev_radar),  # type: ignore[arg-type]
+                        pack_bev_trail(self._seq, now_ns, bev_trail),  # type: ignore[arg-type]
                     ]
                     dead = []
                     for ws in list(self.bev_clients):
@@ -496,8 +780,20 @@ def create_app(
     bag_dir: str = "/tmp/e2e_bags",
     safety_lib_path: str = DEFAULT_LIB_PATH,
     enable_bg_loop: bool = True,
+    mode: str = "hil",
+    lidar_topic: str = "/sensing/lidar/top/pointcloud_before_sync",
+    camera_compressed: bool = False,
+    sensor_config: Optional[str] = None,
 ) -> FastAPI:
-    rt = OrchestratorRuntime(agent_url=agent_url, bag_dir=bag_dir, safety_lib_path=safety_lib_path)
+    rt = OrchestratorRuntime(
+        agent_url=agent_url,
+        bag_dir=bag_dir,
+        safety_lib_path=safety_lib_path,
+        mode=mode,
+        lidar_topic=lidar_topic,
+        camera_compressed=camera_compressed,
+        sensor_config=sensor_config,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -509,6 +805,7 @@ def create_app(
             if enable_bg_loop:
                 await rt.stop()
             else:
+                rt.proc_mgr.shutdown()
                 rt.agent.stop_session(force=True)
                 rt.safety.close()
 
@@ -516,19 +813,92 @@ def create_app(
     app.state.runtime = rt
 
     # ---- Sensors & DAG (Req 1) ----
+    def _sensors_response() -> Dict[str, Any]:
+        payload = rt.dag.list_sensors(rt._last_sensor_override)
+        payload["profile_name"] = rt.sensor_cfg.profile_name
+        payload["config_path"] = rt.sensor_cfg.config_path
+        payload["viewport"] = dict(rt.sensor_cfg.viewport)
+        payload["mode"] = rt.mode
+        return payload
+
     @app.get("/api/v1/sensors")
     async def get_sensors():
-        return rt.dag.list_sensors(rt._last_sensor_override)
+        return _sensors_response()
+
+    @app.get("/api/v1/sensors/config")
+    async def get_sensor_config():
+        return rt.sensor_cfg.to_dict()
+
+    @app.put("/api/v1/sensors/config")
+    async def put_sensor_config(req: SensorConfigPatchReq):
+        if _is_active_driving_locked():
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": "Exit AUTO/ENGAGED before changing sensor profile."},
+            )
+        patch: Dict[str, Any] = {}
+        if req.profile_name is not None:
+            patch["profile_name"] = req.profile_name
+        if req.viewport is not None:
+            patch["viewport"] = req.viewport
+        if req.sensors is not None:
+            patch["sensors"] = req.sensors
+        rt.sensor_cfg.apply_patch(patch)
+        saved_path = None
+        if req.save and rt.sensor_cfg.config_path:
+            saved_path = save_sensor_config(rt.sensor_cfg, rt.sensor_cfg.config_path)
+        await asyncio.to_thread(rt._apply_sensor_config_live, restart_bridge=True)
+        return {
+            "saved_path": saved_path,
+            "config": rt.sensor_cfg.to_dict(),
+            "sensors": _sensors_response(),
+        }
+
+    @app.post("/api/v1/sensors/config/reload")
+    async def post_sensor_config_reload():
+        if _is_active_driving_locked():
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": "Exit AUTO/ENGAGED before reloading sensor profile."},
+            )
+        if not rt.sensor_cfg.config_path:
+            raise HTTPException(status_code=400, detail="No sensor config file path is configured.")
+        try:
+            rt.sensor_cfg = load_sensor_config(rt.sensor_cfg.config_path)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to reload config: {exc}")
+        await asyncio.to_thread(rt._apply_sensor_config_live, restart_bridge=True)
+        return {
+            "reloaded": rt.sensor_cfg.config_path,
+            "config": rt.sensor_cfg.to_dict(),
+            "sensors": _sensors_response(),
+        }
 
     @app.patch("/api/v1/sensors/{sensor_id}")
     async def patch_sensor(sensor_id: str, req: SensorPatchReq):
         try:
-            return rt.dag.patch_sensor(
+            res = rt.dag.patch_sensor(
                 sensor_id,
                 hub_enabled=req.hub_enabled,
                 driver_running=req.driver_running,
                 force=req.force,
             )
+            if rt.mode == "ros2":
+                want_running = (
+                    bool(req.driver_running)
+                    if req.driver_running is not None
+                    else (bool(req.hub_enabled) if req.hub_enabled is not None else True)
+                )
+                proc_id = await asyncio.to_thread(rt._sync_sensor_process, sensor_id, want_running)
+                rt._reconcile_ros2_sensors()
+                spec = rt.sensor_cfg.sensor_by_id(sensor_id)
+                if spec is not None:
+                    res = rt.dag.sensor_dict(spec, rt._last_sensor_override)
+                if proc_id:
+                    res["process_id"] = proc_id
+            if rt.ros_bridge is not None:
+                rt.ros_bridge.publish_stream_mask(rt.dag.stream_enabled_mask())
+            return res
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Unknown sensor '{sensor_id}'")
         except ConflictError as exc:
@@ -539,6 +909,23 @@ def create_app(
         force = req.force if req else False
         try:
             sensors = rt.dag.apply_preset(preset_id, force=force)
+            if rt.mode == "ros2":
+                # Reconcile every managed process referenced by enabled sensors.
+                proc_to_sids = rt.sensor_cfg.process_to_sensors()
+                for proc_id, sids in proc_to_sids.items():
+                    want = any(
+                        rt.dag.units[sid].driver_running and rt.dag.units[sid].hub_enabled
+                        for sid in sids
+                        if sid in rt.dag.units
+                    )
+                    if want:
+                        await asyncio.to_thread(rt.proc_mgr.start_process, proc_id)
+                    else:
+                        await asyncio.to_thread(rt.proc_mgr.stop_process, proc_id)
+                rt._reconcile_ros2_sensors()
+                sensors = rt.dag.list_sensors(rt._last_sensor_override)["sensors"]
+            if rt.ros_bridge is not None:
+                rt.ros_bridge.publish_stream_mask(rt.dag.stream_enabled_mask())
             return {"active_preset": preset_id, "sensors": sensors}
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Unknown preset '{preset_id}'")
@@ -548,7 +935,16 @@ def create_app(
     @app.post("/api/v1/units/{unit_id}/restart")
     async def post_restart_unit(unit_id: str, force: bool = Query(default=False)):
         try:
-            return rt.dag.restart_unit(unit_id, force=force)
+            res = rt.dag.restart_unit(unit_id, force=force)
+            if rt.mode == "ros2":
+                proc_id = rt.sensor_cfg.sensor_to_process().get(unit_id)
+                if not proc_id and unit_id in rt.proc_mgr.processes:
+                    proc_id = unit_id
+                if proc_id:
+                    await asyncio.to_thread(rt.proc_mgr.restart_process, proc_id)
+                    rt._reconcile_ros2_sensors()
+                    res["process_id"] = proc_id
+            return res
         except KeyError:
             raise HTTPException(status_code=404, detail=f"Unknown unit '{unit_id}'")
         except ConflictError as exc:
@@ -556,7 +952,10 @@ def create_app(
 
     @app.get("/api/v1/dag")
     async def get_dag():
-        return rt.dag.dag_snapshot()
+        snap = rt.dag.dag_snapshot()
+        snap["runtime_mode"] = rt.mode
+        snap["ros_nodes"] = rt.ros_bridge.node_liveness() if rt.ros_bridge is not None else {}
+        return snap
 
     # ---- DBW & Interlocks (Req 2) ----
     @app.get("/api/v1/dbw/status")
@@ -594,6 +993,8 @@ def create_app(
         else:
             rt.dag.set_unit_state("dbw_bridge", "HEALTHY", "DBW_ENGAGED: relay armed (transition_filter 1.2s)", running=True)
 
+        if rt.ros_bridge is not None:
+            rt.ros_bridge.send_supervisor_command({"cmd": "dbw_stage", "target": target, "confirm": confirm})
         st = rt.safety.snapshot()
         st["override_flags"] = rt._override_flags
         rt.emit_event("dbw_changed", st)
@@ -612,6 +1013,8 @@ def create_app(
                 content={"error": "MODE_REJECTED", "message": f"Cannot enter {mode} from {st['stage']}/{st['supervisor_state']}", "failed_checks": [c for c in st["prearm"] if not c["ok"]]},
             )
         rt.dag.set_auto_mode(mode == "AUTO")
+        if rt.ros_bridge is not None:
+            rt.ros_bridge.send_supervisor_command({"cmd": "mode", "mode": mode})
         st = rt.safety.snapshot()
         st["override_flags"] = rt._override_flags
         rt.emit_event("dbw_changed", st)
@@ -623,6 +1026,8 @@ def create_app(
         profile = req.profile if req else "EMERGENCY"
         now_ns = time.monotonic_ns()
         rt.safety.trigger_estop(now_ns, profile=profile, reason=f"estop:{source}")
+        if rt.ros_bridge is not None:
+            rt.ros_bridge.send_supervisor_command({"cmd": "estop", "profile": profile, "reason": f"estop:{source}"})
         st = rt.safety.snapshot()
         rt.dag.append_log("dbw_bridge", f"E-STOP triggered by {source} -> {st['supervisor_state']} ({profile})")
         rt.emit_event("mrm_triggered", {"reason": f"estop:{source}", "profile": profile})
@@ -637,35 +1042,376 @@ def create_app(
                 content={"error": "RESET_BLOCKED", "message": "Vehicle must be stopped (<0.05 m/s) with faults cleared"},
             )
         rt._agent_lease_lost_latched = False
+        if rt.ros_bridge is not None:
+            rt.ros_bridge.send_supervisor_command({"cmd": "reset_mrm"})
         st = rt.safety.snapshot()
         st["override_flags"] = rt._override_flags
         rt.emit_event("dbw_changed", st)
         return st
 
     # ---- Recorder & Shadow Studio (Req 3) ----
+    _DISK_LEVEL_MAP = {
+        "OK": "OK",
+        "WARN_LOW": "WARN",
+        "DOWNGRADE_ONLY": "DOWNGRADE",
+        "HARD_STOP": "HARD_STOP",
+    }
+
+    def _categorize_topic(topic: str) -> str:
+        t = topic.lower()
+        if "camera" in t or "image" in t or "nvjpeg" in t:
+            return "Camera"
+        if "velodyne" in t or "lidar" in t or "pointcloud" in t or t == "/scan":
+            return "LiDAR"
+        if "radar" in t or "esr" in t:
+            return "Radar"
+        if "imu" in t or "novatel" in t or "gnss" in t or t.endswith("/fix"):
+            return "IMU / GNSS"
+        if "pacmod" in t or "vehicle/status" in t or "can_bus" in t:
+            return "Vehicle CAN (PACMod3)"
+        if "localization" in t or t in ("/tf", "/tf_static") or "odom" in t:
+            return "Localization / TF"
+        if t.startswith("/e2e") or t == "/diagnostics" or t.startswith("/control"):
+            return "E2E / Diagnostics"
+        return "Other Live Topics"
+
+    def _profile_preset_topics() -> Dict[str, List[str]]:
+        minimal = [
+            "/localization/kinematic_state",
+            "/localization/acceleration",
+            "/pacmod/steering_rpt",
+            "/pacmod/brake_rpt",
+            "/pacmod/accel_rpt",
+            "/pacmod/shift_rpt",
+            "/pacmod/turn_rpt",
+            "/pacmod/vehicle_speed_rpt",
+            "/pacmod/wheel_speed_rpt",
+            "/pacmod/global_rpt",
+            "/radar_1/radar_tracks",
+            "/radar_1/objects",
+            "/tf",
+            "/tf_static",
+            "/e2e/bookmarks",
+            "/e2e/shadow/metrics",
+            "/e2e/sensor_hub/status",
+            "/e2e/safety_supervisor/status",
+            "/diagnostics",
+        ]
+        training = list(dict.fromkeys(minimal + [
+            "/camera0/image_raw/compressed",
+            "/camera0/camera_info",
+            "/camera1/image_raw/compressed",
+            "/camera1/camera_info",
+            "/velodyne_points",
+            "/novatel/oem7/imu/data",
+            "/novatel/oem7/imu/data_raw",
+            "/novatel/oem7/fix",
+            "/novatel/oem7/inspva",
+            "/radar_1/esr_track",
+            "/radar_1/esr_status_1",
+            "/pacmod/steering_aux_rpt",
+            "/pacmod/brake_aux_rpt",
+            "/pacmod/accel_aux_rpt",
+            "/pacmod/shift_aux_rpt",
+        ]))
+        debug_raw = list(dict.fromkeys(training + [
+            "/camera0/image_raw",
+            "/camera1/image_raw",
+            "/pacmod/from_can_bus",
+            "/radar_1/from_can_bus",
+        ]))
+        return {
+            "minimal_shadow": minimal,
+            "training_full": training,
+            "debug_raw": debug_raw,
+        }
+
+    def _normalize_ros2_recorder_status(rec_live: Dict[str, Any]) -> Dict[str, Any]:
+        write_mb = float(rec_live.get("write_rate_mb_s", 0.0))
+        free_gb = float(rec_live.get("disk_free_gb", 0.0))
+        disk_health = str(rec_live.get("disk_health", "OK"))
+        est_min = min(9999.0, (free_gb * 1024.0 / max(0.5, write_mb)) / 60.0) if free_gb > 0 else 0.0
+        raw_clips = list(rec_live.get("clips", []))
+        recent_clips = [
+            {
+                "seq": c.get("seq", 0),
+                "reason": c.get("reason", "clip"),
+                "path": c.get("path", ""),
+                "sidecar_path": c.get("sidecar_path", ""),
+                "tags": list(c.get("tags", [])),
+                "message_count": c.get("message_count", 0),
+                "size_bytes": int(c.get("byte_size", c.get("size_bytes", 0))),
+            }
+            for c in reversed(raw_clips)
+        ]
+        custom_topics = list(rec_live.get("custom_topics", []) or rt.recorder_custom_topics)
+        prof = "custom" if custom_topics else str(rec_live.get("profile", rt.recorder_profile))
+        return {
+            **rec_live,
+            "backend": "ros2",
+            "recorder_online": True,
+            "profile": prof,
+            "write_mbps": write_mb,
+            "free_gb": free_gb,
+            "est_minutes_left": round(est_min, 1),
+            "disk_level": _DISK_LEVEL_MAP.get(disk_health, "OK"),
+            "ring_window_s": 30.0,
+            "recent_clips": recent_clips,
+            "custom_topics": custom_topics,
+            "ade_sparkline": [],
+        }
+
+    def _standby_ros2_recorder_status() -> Dict[str, Any]:
+        free_gb, _, _, disk_code = rt.recorder.disk_stats()
+        disk_labels = {0: "OK", 1: "WARN", 2: "DOWNGRADE", 3: "HARD_STOP"}
+        prof = "custom" if rt.recorder_custom_topics else rt.recorder_profile
+        return {
+            "backend": "ros2",
+            "recorder_online": False,
+            "mode": "IDLE",
+            "profile": prof,
+            "recording": False,
+            "disk_health": disk_labels.get(disk_code, "OK"),
+            "disk_level": disk_labels.get(disk_code, "OK"),
+            "disk_free_gb": round(free_gb, 2),
+            "free_gb": round(free_gb, 2),
+            "write_rate_mb_s": 0.0,
+            "write_mbps": 0.0,
+            "est_minutes_left": 9999.0 if free_gb > 0 else 0.0,
+            "ring_duration_s": 0.0,
+            "ring_window_s": 30.0,
+            "ring_fill_pct": 0.0,
+            "ring_bytes": 0,
+            "pending_clips": 0,
+            "total_messages_written": 0,
+            "total_bytes_written": 0,
+            "active_continuous_path": "",
+            "last_continuous_path": "",
+            "subscribed_topics": [],
+            "custom_topics": list(rt.recorder_custom_topics),
+            "clips": [],
+            "recent_clips": [],
+            "ade_sparkline": [],
+        }
+
+    def _build_recorder_topic_catalog() -> Dict[str, Any]:
+        presets = _profile_preset_topics()
+        live_map: Dict[str, str] = {}
+        if rt.ros_bridge is not None:
+            for row in rt.ros_bridge.list_ros_topics():
+                tname = row.get("topic", "")
+                if tname and tname not in ("/parameter_events", "/rosout") and not tname.endswith("/transition_event"):
+                    live_map[tname] = row.get("msg_type", "")
+
+        subscribed: Set[str] = set()
+        if rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder"):
+            rec_live = rt.ros_bridge.snapshot_state().get("recorder") or {}
+            subscribed = set(rec_live.get("subscribed_topics", []))
+
+        selected = set(rt.recorder_custom_topics)
+        ordered_topics: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(t: str) -> None:
+            tt = (t or "").strip()
+            if tt and tt not in seen:
+                seen.add(tt)
+                ordered_topics.append(tt)
+
+        for t in presets["debug_raw"]:
+            _add(t)
+        for s in rt.sensor_cfg.enabled_specs():
+            if s.get("topic"):
+                _add(str(s["topic"]))
+            if s.get("info_topic"):
+                _add(str(s["info_topic"]))
+        for t in sorted(live_map.keys()):
+            _add(t)
+        for t in sorted(subscribed):
+            _add(t)
+        for t in sorted(selected):
+            _add(t)
+
+        cat_order = [
+            "Camera",
+            "LiDAR",
+            "Radar",
+            "IMU / GNSS",
+            "Vehicle CAN (PACMod3)",
+            "Localization / TF",
+            "E2E / Diagnostics",
+            "Other Live Topics",
+        ]
+        items: List[Dict[str, Any]] = []
+        for t in ordered_topics:
+            items.append({
+                "topic": t,
+                "category": _categorize_topic(t),
+                "msg_type": live_map.get(t, ""),
+                "live": t in live_map,
+                "subscribed": t in subscribed,
+                "selected": t in selected,
+            })
+        items.sort(key=lambda r: (cat_order.index(r["category"]) if r["category"] in cat_order else 99, not r["live"], r["topic"]))
+        return {
+            "mode": rt.mode,
+            "recorder_online": bool(rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder")),
+            "custom_topics": list(rt.recorder_custom_topics),
+            "subscribed_topics": sorted(subscribed),
+            "live_count": len(live_map),
+            "presets": presets,
+            "categories": cat_order,
+            "topics": items,
+        }
+
     @app.get("/api/v1/recorder/status")
     async def get_recorder_status():
+        if rt.mode == "ros2":
+            if rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder"):
+                rec_live = rt.ros_bridge.snapshot_state().get("recorder")
+                if rec_live:
+                    return _normalize_ros2_recorder_status(rec_live)
+            return _standby_ros2_recorder_status()
         s = rt._last_sim_snapshot
-        return rt.recorder.status_dict(
+        st = rt.recorder.status_dict(
             ade_m=float(s.get("ade_m", 0.0)),
             fde_1s=float(s.get("fde_1s_m", 0.0)),
             fde_2s=float(s.get("fde_2s_m", 0.0)),
             fde_3s=float(s.get("fde_3s_m", 0.0)),
         )
+        st["backend"] = "hil"
+        st["recorder_online"] = True
+        st["subscribed_topics"] = []
+        st["custom_topics"] = list(rt.recorder_custom_topics)
+        return st
+
+    @app.get("/api/v1/recorder/topics")
+    async def get_recorder_topics():
+        return _build_recorder_topic_catalog()
+
+    @app.put("/api/v1/recorder/topics")
+    async def put_recorder_topics(req: RecorderTopicsReq):
+        cleaned: List[str] = []
+        seen: Set[str] = set()
+        for t in req.topics:
+            tt = t.strip()
+            if tt and tt not in seen:
+                seen.add(tt)
+                cleaned.append(tt)
+        rt.recorder_custom_topics = cleaned
+        if cleaned:
+            rt.recorder_profile = "custom"
+        if rt.mode == "ros2" and rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder"):
+            rt.ros_bridge.send_recorder_command({"cmd": "set_topics", "topics": cleaned})
+        return _build_recorder_topic_catalog()
 
     @app.post("/api/v1/recorder/start")
     async def post_recorder_start(req: RecorderStartReq):
+        profile = (req.profile or "training_full").strip()
+        if req.topics is not None:
+            rt.recorder_custom_topics = list(dict.fromkeys(t.strip() for t in req.topics if t.strip()))
+        topics_to_send = (
+            list(rt.recorder_custom_topics) if profile == "custom" else []
+        )
+        if profile == "custom" and not topics_to_send:
+            raise HTTPException(
+                status_code=400,
+                detail="Select at least one topic before recording in custom mode.",
+            )
+        rt.recorder_profile = profile
+
+        if rt.mode == "ros2":
+            if rt.ros_bridge is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "RECORDER_OFFLINE", "message": "ROS 2 bridge is not active."},
+                )
+            # Auto-start e2e_recorder if offline rather than silently recording fake HIL data.
+            bridge = rt.ros_bridge
+            if not bridge.node_liveness().get("recorder"):
+                init_profile = "training_full" if profile == "custom" else profile
+                st_proc = await asyncio.to_thread(
+                    rt.proc_mgr.start_process,
+                    "e2e_recorder",
+                    {
+                        "bag_dir": rt.proc_mgr.bag_dir,
+                        "mode": "IDLE",
+                        "profile": init_profile,
+                    },
+                )
+                if st_proc.get("state") == "FAILED":
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "RECORDER_OFFLINE",
+                            "message": "e2e_recorder process failed to start; check proc:e2e_recorder log.",
+                        },
+                    )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    bridge = rt.ros_bridge
+                    if bridge is None or bridge.node_liveness().get("recorder"):
+                        break
+                    await asyncio.sleep(0.2)
+            bridge = rt.ros_bridge
+            if bridge is None or not bridge.node_liveness().get("recorder"):
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "RECORDER_OFFLINE",
+                        "message": "e2e_recorder ROS 2 node did not come online; check proc:e2e_recorder log.",
+                    },
+                )
+            bridge.send_recorder_command({
+                "cmd": "start",
+                "mode": req.mode,
+                "profile": profile,
+                "tags": req.tags,
+                "topics": topics_to_send,
+            })
+            await asyncio.sleep(0.35)
+            rec_live = bridge.snapshot_state().get("recorder")
+            if rec_live:
+                return _normalize_ros2_recorder_status(rec_live)
+            return {"sent": True, "backend": "ros2", "mode": req.mode, "profile": profile, "recording": True}
+
+        hil_profile = "training_full" if profile == "custom" else profile
         try:
-            return rt.recorder.start(req.mode, req.profile, req.tags)
+            res = rt.recorder.start(req.mode, hil_profile, req.tags)
+            res["backend"] = "hil"
+            return res
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/v1/recorder/stop")
     async def post_recorder_stop():
+        if rt.mode == "ros2":
+            if rt.ros_bridge is None or not rt.ros_bridge.node_liveness().get("recorder"):
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "RECORDER_OFFLINE", "message": "e2e_recorder ROS 2 node is not running."},
+                )
+            prev_live = rt.ros_bridge.snapshot_state().get("recorder") or {}
+            saved_path = str(prev_live.get("active_continuous_path") or prev_live.get("last_continuous_path") or "")
+            rt.ros_bridge.send_recorder_command({"cmd": "stop"})
+            await asyncio.sleep(0.25)
+            return {"sent": True, "backend": "ros2", "recording": False, "path": saved_path}
         return rt.recorder.stop()
 
     @app.post("/api/v1/recorder/bookmark")
     async def post_recorder_bookmark(req: BookmarkReq):
+        if rt.mode == "ros2":
+            if rt.ros_bridge is None or not rt.ros_bridge.node_liveness().get("recorder"):
+                return JSONResponse(
+                    status_code=503,
+                    content={"error": "RECORDER_OFFLINE", "message": "e2e_recorder ROS 2 node is not running."},
+                )
+            rt.ros_bridge.send_recorder_command({
+                "cmd": "bookmark",
+                "label": req.label,
+                "tags": req.tags,
+            })
+            return {"sent": True, "backend": "ros2", "label": req.label, "tags": req.tags}
         s = rt._last_sim_snapshot
         return rt.recorder.bookmark(
             label=req.label,
@@ -677,10 +1423,19 @@ def create_app(
 
     @app.patch("/api/v1/recorder/triggers")
     async def patch_recorder_triggers(req: TriggerPatchReq):
-        return rt.recorder.update_triggers(req.model_dump())
+        payload = req.model_dump()
+        if rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder"):
+            rt.ros_bridge.send_recorder_command({"cmd": "triggers", **payload})
+            return {"sent": True, "backend": "ros2", "triggers": payload}
+        return rt.recorder.update_triggers(payload)
 
     @app.get("/api/v1/recorder/clips")
     async def get_recorder_clips(offset: int = 0, limit: int = 50):
+        if rt.ros_bridge is not None and rt.ros_bridge.node_liveness().get("recorder"):
+            rec_live = rt.ros_bridge.snapshot_state().get("recorder")
+            if rec_live:
+                clips = list(rec_live.get("clips", []))
+                return {"clips": clips[offset:offset + limit], "total": len(clips)}
         return rt.recorder.list_clips(offset=offset, limit=limit)
 
     # ---- Devices & Model Sessions (Req 4) ----
@@ -749,6 +1504,113 @@ def create_app(
         rt.emit_event("session_changed", {"stopped": True, "session_id": session_id})
         return res
 
+    # ---- System Control Center (Mode Switch, Rebuild, Process Launcher, VimbaX Tuning) ----
+    def _is_active_driving_locked() -> bool:
+        st = rt.safety.snapshot()
+        return st["stage"] == "ENGAGED" or st["supervisor_state"] == "AUTO"
+
+    @app.get("/api/v1/system/status")
+    async def get_system_status():
+        snap = rt.proc_mgr.status_snapshot()
+        snap["mode"] = rt.mode
+        snap["ros_nodes"] = rt.ros_bridge.node_liveness() if rt.ros_bridge is not None else {}
+        return snap
+
+    @app.post("/api/v1/system/mode")
+    async def post_system_mode(req: SystemModeReq):
+        if _is_active_driving_locked():
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": "Exit AUTO/ENGAGED before switching runtime mode."},
+            )
+        try:
+            new_mode = await asyncio.to_thread(rt.set_mode, req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to switch mode: {exc}")
+        return {"mode": new_mode, "ros_nodes": rt.ros_bridge.node_liveness() if rt.ros_bridge is not None else {}}
+
+    @app.post("/api/v1/system/detach")
+    async def post_system_detach(req: SystemDetachReq):
+        rt.proc_mgr.detach_on_exit = bool(req.detach_on_exit)
+        return {"detach_on_exit": rt.proc_mgr.detach_on_exit}
+
+    @app.post("/api/v1/system/build")
+    async def post_system_build(req: Optional[SystemBuildReq] = None):
+        if _is_active_driving_locked():
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": "Exit AUTO/ENGAGED before rebuilding packages."},
+            )
+        pkgs = req.packages if (req and req.packages) else list(BUILDABLE_PACKAGES)
+        try:
+            return rt.proc_mgr.start_build(pkgs)
+        except RuntimeError as exc:
+            return JSONResponse(status_code=409, content={"error": str(exc), "message": "Build already in progress."})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/v1/system/processes/{proc_id}/start")
+    async def post_proc_start(proc_id: str, req: Optional[ProcessActionReq] = None):
+        try:
+            params = req.params if req else None
+            return await asyncio.to_thread(rt.proc_mgr.start_process, proc_id, params)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Unknown process '{proc_id}'")
+
+    @app.post("/api/v1/system/processes/{proc_id}/stop")
+    async def post_proc_stop(proc_id: str):
+        if _is_active_driving_locked() and proc_id in ("e2e_safety_supervisor", "pacmod3_dbw"):
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": f"Cannot stop '{proc_id}' while in AUTO/ENGAGED."},
+            )
+        try:
+            return await asyncio.to_thread(rt.proc_mgr.stop_process, proc_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Unknown process '{proc_id}'")
+
+    @app.post("/api/v1/system/processes/{proc_id}/restart")
+    async def post_proc_restart(proc_id: str, req: Optional[ProcessActionReq] = None):
+        if _is_active_driving_locked() and proc_id in ("e2e_safety_supervisor", "pacmod3_dbw"):
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": f"Cannot restart '{proc_id}' while in AUTO/ENGAGED."},
+            )
+        try:
+            params = req.params if req else None
+            return await asyncio.to_thread(rt.proc_mgr.restart_process, proc_id, params)
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Unknown process '{proc_id}'")
+
+    @app.post("/api/v1/system/presets/{preset_id}")
+    async def post_system_preset(preset_id: str):
+        if _is_active_driving_locked() and preset_id == "stop_all":
+            return JSONResponse(
+                status_code=409,
+                content={"error": "SAFETY_LOCKED", "message": "Exit AUTO/ENGAGED before stopping all nodes."},
+            )
+        if preset_id != "stop_all" and rt.mode != "ros2":
+            try:
+                await asyncio.to_thread(rt.set_mode, "ros2")
+            except Exception as exc:
+                rt.dag.append_log("e2e_sensor_hub", f"Auto-switch to ROS 2 warning: {exc}")
+        try:
+            res = await asyncio.to_thread(rt.proc_mgr.apply_preset, preset_id)
+            res["mode"] = rt.mode
+            return res
+        except KeyError:
+            raise HTTPException(status_code=404, detail=f"Unknown preset '{preset_id}'")
+
+    @app.post("/api/v1/system/vimbax/{cam_ns}/features")
+    async def post_vimbax_features(cam_ns: str, req: VimbaxFeaturesReq):
+        feats = {k: v for k, v in req.model_dump().items() if v is not None}
+        try:
+            return await asyncio.to_thread(rt.proc_mgr.apply_vimbax_features, cam_ns, feats)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     # ---- Interactive HIL Fault Injection ----
     @app.post("/api/v1/sim/fault")
     async def post_sim_fault(req: FaultReq):
@@ -788,12 +1650,15 @@ def create_app(
                 snap = rt.safety.snapshot()
                 sess = rt.agent.active_session
                 fps_est = 1000.0 / max(10.0, sess.infer_ms) if (sess and sess.infer_ms > 0) else 0.0
-                jpg = rt.sim.render_camera_jpeg(
-                    cam_id,
-                    supervisor_state=str(snap["supervisor_state"]),
-                    active=active,
-                    model_fps=fps_est,
-                )
+                if rt.ros_bridge is not None:
+                    jpg = rt.ros_bridge.get_camera_jpeg(cam_id)
+                else:
+                    jpg = rt.sim.render_camera_jpeg(
+                        cam_id,
+                        supervisor_state=str(snap["supervisor_state"]),
+                        active=active,
+                        model_fps=fps_est,
+                    )
                 yield boundary + b"\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n"
                 await asyncio.sleep(0.10)
 
@@ -839,6 +1704,47 @@ def create_app(
     @app.websocket("/ws/logs/{target}")
     async def ws_logs(ws: WebSocket, target: str):
         await ws.accept()
+        if target == "build":
+            initial = rt.proc_mgr.get_build_logs(tail=500)
+            for line in initial:
+                await ws.send_text(line)
+            sent = len(initial)
+            try:
+                while True:
+                    await asyncio.sleep(0.4)
+                    cur = rt.proc_mgr.get_build_logs(tail=2000)
+                    if len(cur) > sent:
+                        for line in cur[sent:]:
+                            await ws.send_text(line)
+                        sent = len(cur)
+                    elif len(cur) < sent:
+                        # Build was cleared & restarted; replay from start.
+                        await ws.send_text("--- Build restarted ---")
+                        for line in cur:
+                            await ws.send_text(line)
+                        sent = len(cur)
+            except WebSocketDisconnect:
+                pass
+            return
+
+        proc_id = target.split(":", 1)[1] if target.startswith("proc:") else target
+        if target.startswith("proc:") or proc_id in rt.proc_mgr.processes:
+            initial = rt.proc_mgr.get_process_logs(proc_id, tail=500)
+            for line in initial:
+                await ws.send_text(line)
+            sent = len(initial)
+            try:
+                while True:
+                    await asyncio.sleep(0.4)
+                    cur = rt.proc_mgr.get_process_logs(proc_id, tail=2000)
+                    if len(cur) > sent:
+                        for line in cur[sent:]:
+                            await ws.send_text(line)
+                        sent = len(cur)
+            except WebSocketDisconnect:
+                pass
+            return
+
         if target.startswith("session:"):
             sess_id = target.split(":", 1)[1]
             sess = rt.agent.active_session
@@ -933,12 +1839,15 @@ def create_app(
                         cam_id = cam_order[idx]
                         u = rt.dag.units.get(cam_id)
                         active = bool(u and u.driver_running and u.hub_enabled and u.state == "HEALTHY")
-                        jpg = rt.sim.render_camera_jpeg(
-                            cam_id,
-                            supervisor_state=sup_str,
-                            active=active,
-                            model_fps=fps_est,
-                        )
+                        if rt.ros_bridge is not None:
+                            jpg = rt.ros_bridge.get_camera_jpeg(cam_id)
+                        else:
+                            jpg = rt.sim.render_camera_jpeg(
+                                cam_id,
+                                supervisor_state=sup_str,
+                                active=active,
+                                model_fps=fps_est,
+                            )
                         pkt = struct.pack("<BI", idx, len(jpg)) + jpg
                         await ws.send_bytes(pkt)
                     await asyncio.sleep(0.10)

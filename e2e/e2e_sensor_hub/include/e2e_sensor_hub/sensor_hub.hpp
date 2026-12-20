@@ -51,6 +51,13 @@ struct PointXYZIRC
 };
 static_assert(sizeof(PointXYZIRC) == 16);
 
+struct PointFieldSpec
+{
+  std::string name;
+  uint32_t offset{0};
+  uint8_t datatype{0};  // matches sensor_msgs::msg::PointField (INT8=1..FLOAT64=8)
+};
+
 struct PointXYZIRCAEDT
 {
   float x{0.0f};
@@ -201,6 +208,24 @@ public:
   static bool decompress_lidar_roi(
     const CompressedLidarPayload & payload, std::vector<PointXYZIRC> & out_points);
 
+  /// Converts a generic ROS PointCloud2 buffer into packed PointXYZIRC (16 B/pt),
+  /// skipping points with non-finite x/y/z coordinates.
+  static std::vector<uint8_t> convert_pointcloud2_to_xyzirc(
+    const uint8_t * data, std::size_t data_bytes, uint32_t point_step,
+    const std::vector<PointFieldSpec> & fields);
+
+  /// Pure C++ quaternion/rigid-transform helpers (avoids tf2_geometry_msgs distro drift).
+  static std::array<double, 3> rotate_vec_quat(
+    double qx, double qy, double qz, double qw, double vx, double vy, double vz);
+  static std::array<double, 3> transform_point_quat(
+    double tx, double ty, double tz, double qx, double qy, double qz, double qw,
+    double px, double py, double pz);
+  /// Returns quaternion as {qx, qy, qz, qw}.
+  static std::array<double, 4> rpy_to_quat(double roll, double pitch, double yaw);
+
+  /// Serializes current hub/stream/odom status into a compact JSON string.
+  std::string build_status_json(uint64_t now_mono_ns) const;
+
   StreamStats stream_stats(uint32_t modality_bit) const;
   uint64_t emitted_frame_count() const { return frame_id_counter_; }
 
@@ -215,12 +240,14 @@ private:
   {
     CameraInput data;
     uint64_t mono_stamp_ns{0};
+    uint64_t arrival_mono_ns{0};
   };
 
   struct BufferedLidar
   {
     LidarInput data;
     uint64_t mono_stamp_ns{0};
+    uint64_t arrival_mono_ns{0};
   };
 
   struct BufferedRadar
@@ -250,8 +277,13 @@ private:
 
   std::atomic<uint32_t> stream_enabled_mask_{0};
   std::atomic<uint8_t> nav_command_{static_cast<uint8_t>(e2e::NavCommand::STRAIGHT)};
-  uint64_t frame_id_counter_{0};
+  std::atomic<uint64_t> frame_id_counter_{0};
   uint64_t last_timer_emit_ns_{0};
+  uint64_t last_emitted_anchor_ns_{0};
+  uint64_t pending_anchor_stamp_ns_{0};
+  uint64_t pending_anchor_arrival_ns_{0};
+  uint32_t pending_anchor_bit_{0};
+  uint32_t last_valid_mask_{0};
 
   mutable std::mutex mutex_;
   uint32_t calib_epoch_{0};
@@ -264,6 +296,7 @@ private:
   std::deque<e2e::ObservationFrame::ImuSample> imu_buf_;
   std::deque<BufferedGnss> gnss_buf_;
 
+  ClockOffsetState unix_clock_offset_{};
   std::array<ClockOffsetState, 32> clock_offsets_{};
   std::array<StreamStats, 32> stats_{};
   std::array<uint64_t, 32> last_rx_stamp_{};

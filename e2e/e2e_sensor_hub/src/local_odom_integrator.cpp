@@ -172,6 +172,20 @@ bool LocalOdomIntegrator::update_imu(
   const double dt = static_cast<double>(stamp_ns - last_imu_stamp_ns_) * 1e-9;
   last_imu_stamp_ns_ = stamp_ns;
 
+  // Wheel velocity dropout safeguard: prevent runaway dead-reckoning without falsely
+  // entering standstill (so online gyro bias is not corrupted while still moving).
+  if (last_wheel_stamp_ns_ != 0 && stamp_ns > last_wheel_stamp_ns_) {
+    const double wheel_age_s = static_cast<double>(stamp_ns - last_wheel_stamp_ns_) * 1e-9;
+    if (wheel_age_s > config_.wheel_timeout_s) {
+      vx_ = 0.0;
+      vy_ = 0.0;
+      filt_ax_ = 0.0;
+      in_standstill_candidate_ = false;
+      standstill_active_ = false;
+      standstill_start_ns_ = 0;
+    }
+  }
+
   // Update standstill online gyro bias tracker (eliminates pose_ndt dependency!).
   if (standstill_active_) {
     const double a = config_.bias_ema_alpha;

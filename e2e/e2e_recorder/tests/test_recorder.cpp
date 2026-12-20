@@ -242,6 +242,60 @@ void test_shadow_divergence_trigger_and_disk_guard()
   std::cout << "[PASS] test_shadow_divergence_trigger_and_disk_guard\n";
 }
 
+void test_extra_topics_triggers_and_status_json()
+{
+  const std::string bag_dir = "/tmp/test_e2e_extra_bags";
+  std::filesystem::remove_all(bag_dir);
+
+  e2e::recorder::RecorderConfig cfg;
+  cfg.bag_dir = bag_dir;
+  cfg.extra_topics = {"/custom/debug_topic"};
+  cfg.free_bytes_provider = [](const std::string &) { return 80ULL * kGiB; };
+
+  e2e::recorder::RingRecorder rec(cfg);
+  e2e::recorder::ShadowSessionMetadata meta;
+  meta.session_id = "extra_test";
+  std::string err;
+  E2E_CHECK(rec.start(
+    e2e::recorder::RecorderMode::SHADOW_RING,
+    e2e::recorder::RecorderProfile::TRAINING_FULL, meta, 10 * kNs, &err));
+
+  const std::vector<uint8_t> data = {1, 2, 3};
+  // Custom extra topic allowed
+  E2E_CHECK(rec.push_message("/custom/debug_topic", 10 * kNs, 10 * kNs, data.data(), data.size()));
+  // Real sensor hub / Autoware topics allowed in TRAINING_FULL
+  E2E_CHECK(rec.push_message("/sensing/lidar/top/pointcloud_before_sync", 10 * kNs, 10 * kNs, data.data(), data.size()));
+  E2E_CHECK(rec.push_message("/sensing/radar/front_center/tracks", 10 * kNs, 10 * kNs, data.data(), data.size()));
+  E2E_CHECK(rec.push_message("/sensing/camera/CAM_FRONT/image_raw/compressed", 10 * kNs, 10 * kNs, data.data(), data.size()));
+  // debug_raw-only topic still rejected in TRAINING_FULL
+  E2E_CHECK(!rec.push_message("/sensing/lidar/top/pointcloud_raw_ex", 10 * kNs, 10 * kNs, data.data(), data.size()));
+
+  rec.update_triggers(8.0, 5.0, 1.2, 2.0, 0.7);
+  const std::string js = rec.status_json({"/custom/debug_topic"});
+  E2E_CHECK(js.find("\"mode\":\"SHADOW_RING\"") != std::string::npos);
+  E2E_CHECK(js.find("\"profile\":\"training_full\"") != std::string::npos);
+  E2E_CHECK(js.find("\"recording\":true") != std::string::npos);
+  E2E_CHECK(js.find("\"pre_s\":8.00") != std::string::npos);
+  E2E_CHECK(js.find("\"/custom/debug_topic\"") != std::string::npos);
+
+  // Custom topic allowlist overrides profile topics when non-empty.
+  rec.set_custom_topics({"/camera0/image_raw", "/pacmod/steering_rpt"});
+  E2E_CHECK(rec.push_message("/camera0/image_raw", 11 * kNs, 11 * kNs, data.data(), data.size()));
+  E2E_CHECK(rec.push_message("/pacmod/steering_rpt", 11 * kNs, 11 * kNs, data.data(), data.size()));
+  E2E_CHECK(rec.push_message("/e2e/bookmarks", 11 * kNs, 11 * kNs, data.data(), data.size()));
+  E2E_CHECK(!rec.push_message("/velodyne_points", 11 * kNs, 11 * kNs, data.data(), data.size()));
+  const std::string js_custom = rec.status_json({"/camera0/image_raw", "/pacmod/steering_rpt"});
+  E2E_CHECK(js_custom.find("\"custom_topics\":[\"/camera0/image_raw\",\"/pacmod/steering_rpt\"]") != std::string::npos);
+
+  // Clearing custom topics restores profile filtering.
+  rec.set_custom_topics({});
+  E2E_CHECK(rec.push_message("/velodyne_points", 12 * kNs, 12 * kNs, data.data(), data.size()));
+
+  E2E_CHECK(rec.stop(&err));
+  std::filesystem::remove_all(bag_dir);
+  std::cout << "[PASS] test_extra_topics_triggers_and_status_json\n";
+}
+
 }  // namespace
 
 int main()
@@ -250,6 +304,7 @@ int main()
   test_ring_buffer_pre_post_roll_and_eviction();
   test_overlapping_trigger_coalescing_cap();
   test_shadow_divergence_trigger_and_disk_guard();
+  test_extra_topics_triggers_and_status_json();
   std::cout << "ALL e2e_recorder tests passed!\n";
   return 0;
 }

@@ -77,7 +77,10 @@
       <aside class="drawer drawer-left" id="sensor-drawer" aria-label="Sensor Stream Matrix">
         <div class="drawer-header">
           <h2 class="drawer-title">Sensor Matrix</h2>
-          <button type="button" class="icon-btn" id="btn-toggle-sensor-drawer" aria-label="Collapse sensor matrix">«</button>
+          <div class="header-actions">
+            <button type="button" class="chip-btn chip-btn-sm mono" id="sensor-profile-badge" title="Configure active sensors (sensors.yaml)">PROFILE</button>
+            <button type="button" class="icon-btn" id="btn-toggle-sensor-drawer" aria-label="Collapse sensor matrix">«</button>
+          </div>
         </div>
         <div class="preset-bar" id="sensor-presets" role="group" aria-label="Sensor presets"></div>
         <div class="mask-readout mono" id="mask-readout">EN 0x00000 · VAL 0x00000</div>
@@ -90,24 +93,34 @@
           <div class="toolbar-left">
             <button type="button" class="chip-btn" id="btn-open-sensors">Sensors</button>
             <div class="view-seg" role="group" aria-label="Viewport Layout">
-              <button type="button" class="view-btn active" id="btn-view-split" data-layout="split">Split</button>
-              <button type="button" class="view-btn" id="btn-view-bev" data-layout="bev">BEV</button>
-              <button type="button" class="view-btn" id="btn-view-cam" data-layout="cam">Cam Wall</button>
+              <button type="button" class="view-btn active" id="btn-view-split-side" data-layout="split-side" title="BEV left, cameras stacked right">Side</button>
+              <button type="button" class="view-btn" id="btn-view-split" data-layout="split" title="BEV top, cameras bottom">Split</button>
+              <button type="button" class="view-btn" id="btn-view-bev" data-layout="bev" title="Full BEV canvas">BEV</button>
+              <button type="button" class="view-btn" id="btn-view-cam" data-layout="cam" title="Full camera wall">Cams</button>
             </div>
           </div>
           <div class="hud-readouts mono" id="hud-readouts">
             <span class="hud-item"><strong>V</strong> <span id="hud-speed">0.0</span> km/h</span>
             <span class="hud-item"><strong>AX</strong> <span id="hud-accel">0.00</span> m/s²</span>
             <span class="hud-item"><strong>STR</strong> <span id="hud-steer">0.0</span>°</span>
+            <span class="hud-item"><strong>THR</strong> <span id="hud-throttle">0</span>%</span>
+            <span class="hud-item"><strong>BRK</strong> <span id="hud-brake">0</span>%</span>
             <span class="hud-item"><strong>GEAR</strong> <span id="hud-gear">N</span></span>
             <span class="hud-item"><strong>STATE</strong> <span id="hud-state">DISCONNECTED</span></span>
           </div>
           <div class="toolbar-right">
+            <div class="sys-mode-seg" role="group" aria-label="Runtime Mode">
+              <button type="button" class="view-btn" id="btn-sys-mode-hil" data-sys-mode="hil">HIL</button>
+              <button type="button" class="view-btn active" id="btn-sys-mode-ros2" data-sys-mode="ros2">ROS 2</button>
+            </div>
+            <button type="button" class="chip-btn chip-btn-sys" id="btn-open-system-modal">
+              <span id="sys-badge-text">SYSTEM · 0 ON</span>
+            </button>
             <button type="button" class="chip-btn" id="btn-open-devices">Devices</button>
           </div>
         </div>
 
-        <div class="viewport-content layout-split" id="viewport-content">
+        <div class="viewport-content layout-split-side" id="viewport-content">
           <div class="bev-wrap" id="bev-wrap">
             <canvas id="bev-canvas" aria-label="60 FPS Bird's Eye View telemetry canvas"></canvas>
             <div class="bev-legend mono">
@@ -120,14 +133,7 @@
             <div class="supervisor-banner hidden" id="supervisor-banner"></div>
           </div>
 
-          <div class="cam-strip" id="cam-strip" aria-label="Hardware-downsampled camera feeds">
-            <div class="cam-tile" data-cam="cam_front"><canvas id="canvas-cam_front" width="480" height="270" aria-label="Front camera feed"></canvas></div>
-            <div class="cam-tile" data-cam="cam_fl"><canvas id="canvas-cam_fl" width="480" height="270" aria-label="Front-left camera feed"></canvas></div>
-            <div class="cam-tile" data-cam="cam_fr"><canvas id="canvas-cam_fr" width="480" height="270" aria-label="Front-right camera feed"></canvas></div>
-            <div class="cam-tile" data-cam="cam_back"><canvas id="canvas-cam_back" width="480" height="270" aria-label="Back camera feed"></canvas></div>
-            <div class="cam-tile" data-cam="cam_bl"><canvas id="canvas-cam_bl" width="480" height="270" aria-label="Back-left camera feed"></canvas></div>
-            <div class="cam-tile" data-cam="cam_br"><canvas id="canvas-cam_br" width="480" height="270" aria-label="Back-right camera feed"></canvas></div>
-          </div>
+          <div class="cam-strip" id="cam-strip" aria-label="Configured camera feeds"></div>
         </div>
 
         <!-- Compact HIL Fault-Injection Test Bench -->
@@ -214,6 +220,16 @@
             <label for="sel-log-target">Live Log Stream</label>
             <select id="sel-log-target" class="sel-compact">
               <option value="model_session">model_session</option>
+              <option value="build">build (colcon)</option>
+              <option value="proc:vimbax_camera0">proc:vimbax_camera0</option>
+              <option value="proc:vimbax_camera1">proc:vimbax_camera1</option>
+              <option value="proc:velodyne_vlp32c">proc:velodyne_vlp32c</option>
+              <option value="proc:novatel_oem7">proc:novatel_oem7</option>
+              <option value="proc:delphi_radar">proc:delphi_radar</option>
+              <option value="proc:pacmod3_dbw">proc:pacmod3_dbw</option>
+              <option value="proc:e2e_sensor_hub">proc:e2e_sensor_hub</option>
+              <option value="proc:e2e_recorder">proc:e2e_recorder</option>
+              <option value="proc:e2e_safety_supervisor">proc:e2e_safety_supervisor</option>
               <option value="e2e_runtime_bridge">e2e_runtime_bridge</option>
               <option value="e2e_sensor_hub">e2e_sensor_hub</option>
               <option value="local_odom">local_odom</option>
@@ -240,10 +256,12 @@
             <option value="MANUAL">Manual MCAP</option>
           </select>
           <select id="sel-rec-profile" aria-label="Recording profile">
+            <option value="training_full" selected>training_full</option>
             <option value="minimal_shadow">minimal_shadow</option>
-            <option value="training_full">training_full</option>
             <option value="debug_raw">debug_raw</option>
+            <option value="custom">custom (manual)</option>
           </select>
+          <button type="button" class="chip-btn chip-btn-sm" id="btn-rec-topics" title="Manually choose ROS 2 topics to record">Topics</button>
           <button type="button" class="btn-rec" id="btn-rec-start">REC</button>
           <button type="button" class="btn-secondary" id="btn-rec-stop" disabled>STOP</button>
         </div>
@@ -299,6 +317,179 @@
         </ul>
       </div>
     </footer>
+  </div>
+
+  <!-- Modal: System Control Center (Mode Switch, Rebuild, Vehicle Sensors, VimbaX Tuning) -->
+  <div class="modal-backdrop hidden" id="system-modal" role="dialog" aria-modal="true" aria-labelledby="system-modal-title">
+    <div class="modal-card system-modal-card">
+      <div class="popover-head">
+        <div>
+          <h2 id="system-modal-title">System Control Center</h2>
+          <span class="brand-sub mono" id="sys-modal-sub">Mode: ROS 2 · Detach: OFF</span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-system-modal" aria-label="Close system modal">×</button>
+      </div>
+
+      <div class="sys-grid">
+        <!-- Section 0: Sensor Profile & Viewport Config -->
+        <section class="sys-section sys-section-wide" id="sys-sensor-cfg-section">
+          <div class="sys-sec-head">
+            <h3>0. Sensor Profile &amp; Viewport Config <span class="mono sys-muted" id="sys-cfg-path">—</span></h3>
+            <div class="sys-row-inline">
+              <label class="sys-check-inline" for="sel-cfg-layout">
+                <span class="sys-muted">Default Layout</span>
+                <select id="sel-cfg-layout" class="sel-compact" aria-label="Default viewport layout">
+                  <option value="split-side">Side (BEV | Cams)</option>
+                  <option value="split">Split (BEV / Cams)</option>
+                  <option value="bev">BEV Only</option>
+                  <option value="cam">Cam Wall</option>
+                </select>
+              </label>
+              <button type="button" class="btn-secondary" id="btn-cfg-reload">Reload YAML</button>
+              <button type="button" class="btn-primary" id="btn-cfg-save">Save &amp; Apply</button>
+            </div>
+          </div>
+          <div class="sys-sensor-cfg-grid" id="sys-sensor-cfg-grid"></div>
+        </section>
+
+        <!-- Section 1: Mode & Presets -->
+        <section class="sys-section">
+          <div class="sys-sec-head">
+            <h3>1. Runtime Mode &amp; Stack Presets</h3>
+            <label class="sys-check-inline">
+              <input type="checkbox" id="chk-sys-detach" />
+              <span>Detach nodes on UI exit</span>
+            </label>
+          </div>
+          <div class="sys-row-wrap">
+            <div class="view-seg" role="group" aria-label="System Runtime Mode">
+              <button type="button" class="view-btn" id="btn-modal-mode-hil" data-sys-mode="hil">HIL Simulation</button>
+              <button type="button" class="view-btn active" id="btn-modal-mode-ros2" data-sys-mode="ros2">ROS 2 Live</button>
+            </div>
+            <div class="sys-preset-bar" id="sys-preset-bar"></div>
+          </div>
+        </section>
+
+        <!-- Section 2: Workspace Rebuild -->
+        <section class="sys-section">
+          <div class="sys-sec-head">
+            <h3>2. Workspace Rebuild <span class="mono sys-muted">(e2e/ only)</span></h3>
+            <span class="sys-status-pill mono" id="sys-build-badge">IDLE</span>
+          </div>
+          <div class="sys-pkg-grid" id="sys-pkg-grid"></div>
+          <div class="sys-row-wrap">
+            <button type="button" class="btn-primary" id="btn-sys-build">Rebuild Selected</button>
+            <button type="button" class="btn-secondary" id="btn-sys-view-build-log">View Build Log</button>
+            <span class="mono sys-muted" id="sys-build-meta"></span>
+          </div>
+        </section>
+
+        <!-- Section 3: Vehicle Sensors & E2E Processes -->
+        <section class="sys-section sys-section-wide">
+          <div class="sys-sec-head">
+            <h3>3. Vehicle Sensors &amp; E2E Middleware</h3>
+            <span class="mono sys-muted" id="sys-ros-live-summary">ROS nodes: —</span>
+          </div>
+          <div class="sys-proc-list" id="sys-proc-list"></div>
+        </section>
+
+        <!-- Section 4: VimbaX Live GenICam Tuning -->
+        <section class="sys-section sys-section-wide">
+          <div class="sys-sec-head">
+            <h3>4. VimbaX Live GenICam Tuning</h3>
+            <div class="sys-row-inline">
+              <select id="sel-vimbax-cam" class="sel-compact" aria-label="VimbaX camera namespace">
+                <option value="camera0">camera0 — Front Wide (DEV_000F315E05D0)</option>
+                <option value="camera1">camera1 — Front Tele (DEV_000F315E05CE)</option>
+              </select>
+              <span class="mono sys-muted" id="vimbax-xml-hint">XML defaults loaded</span>
+            </div>
+          </div>
+          <div class="vimbax-grid">
+            <div class="form-row">
+              <label for="vb-exposure-auto">ExposureAuto</label>
+              <select id="vb-exposure-auto">
+                <option value="Off">Off</option>
+                <option value="Once">Once</option>
+                <option value="Continuous">Continuous</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="vb-exposure-time">ExposureTimeAbs (µs)</label>
+              <input type="number" id="vb-exposure-time" min="15" max="500000" step="100" />
+            </div>
+            <div class="form-row">
+              <label for="vb-gain-auto">GainAuto</label>
+              <select id="vb-gain-auto">
+                <option value="Off">Off</option>
+                <option value="Once">Once</option>
+                <option value="Continuous">Continuous</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="vb-gain">Gain (dB)</label>
+              <input type="number" id="vb-gain" min="0" max="40" step="0.5" />
+            </div>
+            <div class="form-row">
+              <label for="vb-wb-auto">BalanceWhiteAuto</label>
+              <select id="vb-wb-auto">
+                <option value="Off">Off</option>
+                <option value="Once">Once</option>
+                <option value="Continuous">Continuous</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="vb-fps">AcquisitionFrameRateAbs (Hz)</label>
+              <input type="number" id="vb-fps" min="1" max="60" step="0.5" />
+            </div>
+            <div class="form-row">
+              <label for="vb-stream-bps">StreamBytesPerSecond</label>
+              <input type="number" id="vb-stream-bps" min="1000000" max="125000000" step="1000000" />
+            </div>
+            <div class="form-row vimbax-actions">
+              <button type="button" class="btn-primary" id="btn-vimbax-apply">Apply Live</button>
+            </div>
+          </div>
+          <div class="preflight-box mono hidden" id="vimbax-result-box"></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Manual Recording Topic Picker -->
+  <div class="modal-backdrop hidden" id="recorder-topics-modal" role="dialog" aria-modal="true" aria-labelledby="rec-topics-modal-title">
+    <div class="modal-card rec-topics-modal-card">
+      <div class="popover-head">
+        <div>
+          <h2 id="rec-topics-modal-title">Recording Topic Selector</h2>
+          <span class="brand-sub mono" id="rec-topics-summary">0 selected · 0 live ROS 2 topics</span>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-rec-topics-modal" aria-label="Close topic selector">×</button>
+      </div>
+
+      <div class="rec-topics-toolbar">
+        <input type="text" id="input-rec-topic-filter" placeholder="Filter topics (e.g. camera, pacmod, radar)…" />
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-preset-live">Live Sensors</button>
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-preset-train">Training Full</button>
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-preset-debug">Debug Raw</button>
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-select-live">All Live</button>
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-clear">Clear</button>
+        <button type="button" class="chip-btn chip-btn-sm" id="btn-rt-refresh">Refresh</button>
+      </div>
+
+      <div class="rec-topics-scroll" id="rec-topics-list"></div>
+
+      <div class="rec-topics-footer">
+        <div class="rec-topics-add">
+          <input type="text" id="input-custom-topic" placeholder="/my/custom/topic" />
+          <button type="button" class="btn-secondary" id="btn-add-custom-topic">+ Add Topic</button>
+        </div>
+        <div class="form-actions">
+          <button type="button" class="btn-secondary" id="btn-cancel-rec-topics">Cancel</button>
+          <button type="button" class="btn-primary" id="btn-apply-rec-topics">Apply Selection</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Modal: Add Static LAN e2e-agentd IP -->

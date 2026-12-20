@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iomanip>
 #include <limits>
+#include <sstream>
 #include <vector>
 
 namespace e2e::sensor_hub
@@ -124,7 +126,9 @@ uint64_t SensorHubCore::normalize_timestamp_ns(
     return (sensor_stamp_ns == 0) ? arrival_mono_ns : sensor_stamp_ns;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  auto & st = clock_offsets_[stream_key % clock_offsets_.size()];
+  auto & st = (domain == ClockDomain::UNIX_EPOCH)
+                ? unix_clock_offset_
+                : clock_offsets_[stream_key % clock_offsets_.size()];
   const int64_t sample_offset =
     static_cast<int64_t>(arrival_mono_ns) - static_cast<int64_t>(sensor_stamp_ns);
   if (!st.initialized) {
@@ -136,6 +140,9 @@ uint64_t SensorHubCore::normalize_timestamp_ns(
     // If offset jumps by > 500 ms (e.g. NTP/PTP step), re-snap immediately.
     if (std::abs(delta) > 500000000LL) {
       st.offset_ns = sample_offset;
+    } else if (domain == ClockDomain::UNIX_EPOCH && delta < 0) {
+      // Lower-latency arrival observes tighter bound on host_mono - unix_epoch; track down faster.
+      st.offset_ns += delta / 4;
     } else {
       st.offset_ns += delta / 32;
     }
@@ -166,7 +173,7 @@ void SensorHubCore::push_camera(const CameraInput & cam, uint64_t arrival_mono_n
   const uint64_t ts = (cam.stamp_ns == 0) ? arrival_mono_ns : cam.stamp_ns;
   std::lock_guard<std::mutex> lock(mutex_);
   auto & q = cam_bufs_[cam.cam_idx];
-  q.push_back({cam, ts});
+  q.push_back({cam, ts, arrival_mono_ns});
   while (q.size() > config_.per_stream_ring_cap) q.pop_front();
   record_rx_stat_locked(cam_bit(cam.cam_idx), ts);
 }
@@ -177,7 +184,7 @@ void SensorHubCore::push_lidar(const LidarInput & lidar, uint64_t arrival_mono_n
   const uint64_t ts = (lidar.stamp_ns == 0) ? arrival_mono_ns : lidar.stamp_ns;
   std::lock_guard<std::mutex> lock(mutex_);
   auto & q = lidar_bufs_[lidar.lidar_idx];
-  q.push_back({lidar, ts});
+  q.push_back({lidar, ts, arrival_mono_ns});
   while (q.size() > config_.per_stream_ring_cap) q.pop_front();
   record_rx_stat_locked(e2e::ModalityMask::LIDAR_MAIN, ts);
 }
@@ -318,6 +325,198 @@ bool SensorHubCore::decompress_lidar_roi(
   out_points.resize(payload.num_points);
   std::memcpy(out_points.data(), raw.data(), payload.raw_bytes);
   return true;
+}
+
+std::vector<uint8_t> SensorHubCore::convert_pointcloud2_to_xyzirc(
+  const uint8_t * data, std::size_t data_bytes, uint32_t point_step,
+  const std::vector<PointFieldSpec> & fields)
+{
+  if (data == nullptr || point_step == 0 || data_bytes < point_step) {
+    return {};
+  }
+
+  auto field_width = [](uint8_t dt) -> std::size_t {
+    switch (dt) {
+      case 1:  // INT8
+      case 2:  // UINT8
+        return 1u;
+      case 3:  // INT16
+      case 4:  // UINT16
+        return 2u;
+      case 5:  // INT32
+      case 6:  // UINT32
+      case 7:  // FLOAT32
+        return 4u;
+      case 8:  // FLOAT64
+        return 8u;
+      default:
+        return 0u;
+    }
+  };
+
+  auto valid_field = [&](const PointFieldSpec & f) -> bool {
+    const std::size_t w = field_width(f.datatype);
+    return w > 0u && static_cast<std::size_t>(f.offset) + w <= static_cast<std::size_t>(point_step);
+  };
+
+  const PointFieldSpec * f_x = nullptr;
+  const PointFieldSpec * f_y = nullptr;
+  const PointFieldSpec * f_z = nullptr;
+  const PointFieldSpec * f_intensity = nullptr;
+  const PointFieldSpec * f_return_type = nullptr;
+  const PointFieldSpec * f_channel = nullptr;
+  const PointFieldSpec * f_ring = nullptr;
+
+  for (const auto & f : fields) {
+    if (!valid_field(f)) continue;
+    if (f.name == "x" && (f.datatype == 7u || f.datatype == 8u)) {
+      f_x = &f;
+    } else if (f.name == "y" && (f.datatype == 7u || f.datatype == 8u)) {
+      f_y = &f;
+    } else if (f.name == "z" && (f.datatype == 7u || f.datatype == 8u)) {
+      f_z = &f;
+    } else if (
+      f.name == "intensity" &&
+      (f.datatype == 2u || f.datatype == 4u || f.datatype == 7u || f.datatype == 8u)) {
+      f_intensity = &f;
+    } else if (f.name == "return_type" && (f.datatype == 2u || f.datatype == 4u)) {
+      f_return_type = &f;
+    } else if (f.name == "channel" && (f.datatype == 2u || f.datatype == 4u || f.datatype == 5u)) {
+      f_channel = &f;
+    } else if (f.name == "ring" && (f.datatype == 2u || f.datatype == 4u || f.datatype == 5u)) {
+      f_ring = &f;
+    }
+  }
+
+  if (f_x == nullptr || f_y == nullptr || f_z == nullptr) {
+    return {};
+  }
+  const PointFieldSpec * f_ch = (f_channel != nullptr) ? f_channel : f_ring;
+
+  auto read_double = [](const uint8_t * ptr, const PointFieldSpec & f) -> double {
+    if (f.datatype == 7u) {
+      float v = 0.0f;
+      std::memcpy(&v, ptr + f.offset, sizeof(v));
+      return static_cast<double>(v);
+    }
+    double v = 0.0;
+    std::memcpy(&v, ptr + f.offset, sizeof(v));
+    return v;
+  };
+
+  auto read_u8_intensity = [&](const uint8_t * ptr, const PointFieldSpec & f) -> uint8_t {
+    if (f.datatype == 2u) {
+      return ptr[f.offset];
+    }
+    if (f.datatype == 4u) {
+      uint16_t v = 0u;
+      std::memcpy(&v, ptr + f.offset, sizeof(v));
+      return static_cast<uint8_t>(std::min<uint16_t>(v, 255u));
+    }
+    const double v = read_double(ptr, f);
+    if (!std::isfinite(v) || v <= 0.0) return 0u;
+    const double scaled = (v <= 1.0) ? (v * 255.0) : v;
+    return static_cast<uint8_t>(std::clamp(std::round(scaled), 0.0, 255.0));
+  };
+
+  auto read_u16_channel = [](const uint8_t * ptr, const PointFieldSpec & f) -> uint16_t {
+    if (f.datatype == 2u) {
+      return static_cast<uint16_t>(ptr[f.offset]);
+    }
+    if (f.datatype == 4u) {
+      uint16_t v = 0u;
+      std::memcpy(&v, ptr + f.offset, sizeof(v));
+      return v;
+    }
+    int32_t v = 0;
+    std::memcpy(&v, ptr + f.offset, sizeof(v));
+    return static_cast<uint16_t>(std::clamp<int32_t>(v, 0, 65535));
+  };
+
+  const std::size_t num_pts = data_bytes / static_cast<std::size_t>(point_step);
+  std::vector<uint8_t> out;
+  out.reserve(num_pts * sizeof(PointXYZIRC));
+
+  for (std::size_t i = 0; i < num_pts; ++i) {
+    const uint8_t * ptr = data + i * static_cast<std::size_t>(point_step);
+    const double x = read_double(ptr, *f_x);
+    const double y = read_double(ptr, *f_y);
+    const double z = read_double(ptr, *f_z);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+      continue;
+    }
+
+    PointXYZIRC pt{};
+    pt.x = static_cast<float>(x);
+    pt.y = static_cast<float>(y);
+    pt.z = static_cast<float>(z);
+    if (f_intensity != nullptr) {
+      pt.intensity = read_u8_intensity(ptr, *f_intensity);
+    }
+    if (f_return_type != nullptr) {
+      if (f_return_type->datatype == 2u) {
+        pt.return_type = ptr[f_return_type->offset];
+      } else {
+        uint16_t rt = 0u;
+        std::memcpy(&rt, ptr + f_return_type->offset, sizeof(rt));
+        pt.return_type = static_cast<uint8_t>(std::min<uint16_t>(rt, 255u));
+      }
+    }
+    if (f_ch != nullptr) {
+      pt.channel = read_u16_channel(ptr, *f_ch);
+    }
+
+    const auto prev_size = out.size();
+    out.resize(prev_size + sizeof(PointXYZIRC));
+    std::memcpy(out.data() + prev_size, &pt, sizeof(PointXYZIRC));
+  }
+  return out;
+}
+
+std::array<double, 3> SensorHubCore::rotate_vec_quat(
+  double qx, double qy, double qz, double qw, double vx, double vy, double vz)
+{
+  const double norm = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+  if (norm < 1e-12 || !std::isfinite(norm)) {
+    return {vx, vy, vz};
+  }
+  qx /= norm;
+  qy /= norm;
+  qz /= norm;
+  qw /= norm;
+
+  // v' = v + 2 * q_vec x (q_vec x v + qw * v)
+  const double tx = 2.0 * (qy * vz - qz * vy);
+  const double ty = 2.0 * (qz * vx - qx * vz);
+  const double tz = 2.0 * (qx * vy - qy * vx);
+  return {
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx)};
+}
+
+std::array<double, 3> SensorHubCore::transform_point_quat(
+  double tx, double ty, double tz, double qx, double qy, double qz, double qw,
+  double px, double py, double pz)
+{
+  const auto r = rotate_vec_quat(qx, qy, qz, qw, px, py, pz);
+  return {tx + r[0], ty + r[1], tz + r[2]};
+}
+
+std::array<double, 4> SensorHubCore::rpy_to_quat(double roll, double pitch, double yaw)
+{
+  const double cr = std::cos(roll * 0.5);
+  const double sr = std::sin(roll * 0.5);
+  const double cp = std::cos(pitch * 0.5);
+  const double sp = std::sin(pitch * 0.5);
+  const double cy = std::cos(yaw * 0.5);
+  const double sy = std::sin(yaw * 0.5);
+
+  const double qx = sr * cp * cy - cr * sp * sy;
+  const double qy = cr * sp * cy + sr * cp * sy;
+  const double qz = cr * cp * sy - sr * sp * cy;
+  const double qw = cr * cp * cy + sr * sp * sy;
+  return {qx, qy, qz, qw};
 }
 
 bool SensorHubCore::build_frame(
@@ -561,6 +760,7 @@ bool SensorHubCore::build_frame(
   }
 
   out_frame.modality_valid_mask = valid_mask;
+  last_valid_mask_ = valid_mask;
   if (out_lan_packet != nullptr) {
     out_lan_packet->modality_valid_mask = valid_mask;
     out_lan_packet->add_tlv(e2e::kTlvEgoState, ego_payload.encode());
@@ -576,33 +776,168 @@ bool SensorHubCore::maybe_emit_timer_frame(
   uint64_t now_mono_ns, e2e::ObservationFrame & out_frame, e2e::LanFramePacket * out_lan_packet)
 {
   const uint32_t anchor = active_anchor_bit();
+  const uint32_t enabled = stream_enabled_mask_.load(std::memory_order_acquire);
   uint64_t capture_ns = 0;
   bool should_emit = false;
-  if (anchor == e2e::ModalityMask::LIDAR_MAIN) {
+  {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!lidar_bufs_[0].empty() && lidar_bufs_[0].back().mono_stamp_ns > last_timer_emit_ns_) {
-      capture_ns = lidar_bufs_[0].back().mono_stamp_ns;
-      last_timer_emit_ns_ = capture_ns;
-      should_emit = true;
-    }
-  } else if (anchor == e2e::ModalityMask::CAM_FRONT) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!cam_bufs_[0].empty() && cam_bufs_[0].back().mono_stamp_ns > last_timer_emit_ns_) {
-      capture_ns = cam_bufs_[0].back().mono_stamp_ns;
-      last_timer_emit_ns_ = capture_ns;
-      should_emit = true;
-    }
-  } else {
-    // Fixed timer fallback when neither LIDAR_MAIN nor CAM_FRONT is enabled.
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (last_timer_emit_ns_ == 0 ||
-        now_mono_ns >= last_timer_emit_ns_ + config_.fixed_timer_period_ns) {
-      capture_ns = now_mono_ns;
-      last_timer_emit_ns_ = now_mono_ns;
-      should_emit = true;
+    if (anchor == e2e::ModalityMask::LIDAR_MAIN || anchor == e2e::ModalityMask::CAM_FRONT) {
+      if (pending_anchor_bit_ != anchor) {
+        pending_anchor_stamp_ns_ = 0;
+        pending_anchor_arrival_ns_ = 0;
+        pending_anchor_bit_ = anchor;
+      }
+
+      uint64_t latest_stamp = 0;
+      uint64_t latest_arrival = 0;
+      bool has_anchor = false;
+      if (anchor == e2e::ModalityMask::LIDAR_MAIN && !lidar_bufs_[0].empty()) {
+        latest_stamp = lidar_bufs_[0].back().mono_stamp_ns;
+        latest_arrival = lidar_bufs_[0].back().arrival_mono_ns;
+        has_anchor = true;
+      } else if (anchor == e2e::ModalityMask::CAM_FRONT && !cam_bufs_[0].empty()) {
+        latest_stamp = cam_bufs_[0].back().mono_stamp_ns;
+        latest_arrival = cam_bufs_[0].back().arrival_mono_ns;
+        has_anchor = true;
+      }
+
+      if (has_anchor && latest_stamp > last_emitted_anchor_ns_) {
+        if (pending_anchor_stamp_ns_ == 0) {
+          pending_anchor_stamp_ns_ = latest_stamp;
+          pending_anchor_arrival_ns_ = latest_arrival;
+        } else if (latest_stamp > pending_anchor_stamp_ns_) {
+          // A newer anchor arrived while one was pending: flush the pending anchor cleanly.
+          capture_ns = pending_anchor_stamp_ns_;
+          last_emitted_anchor_ns_ = capture_ns;
+          pending_anchor_stamp_ns_ = latest_stamp;
+          pending_anchor_arrival_ns_ = latest_arrival;
+          should_emit = true;
+        }
+      }
+
+      if (!should_emit && pending_anchor_stamp_ns_ != 0) {
+        bool all_companions_ready = true;
+        for (std::size_t i = 0; i < cam_bufs_.size(); ++i) {
+          const uint32_t bit = cam_bit(i);
+          if (bit == anchor || (enabled & bit) == 0u) continue;
+          if (stats_[bit_to_index(bit)].rx_count == 0u) continue;
+          if (cam_bufs_[i].empty() || cam_bufs_[i].back().mono_stamp_ns < pending_anchor_stamp_ns_) {
+            all_companions_ready = false;
+            break;
+          }
+        }
+        if (all_companions_ready && anchor != e2e::ModalityMask::RADAR_FRONT &&
+            (enabled & e2e::ModalityMask::RADAR_FRONT) != 0u &&
+            stats_[bit_to_index(e2e::ModalityMask::RADAR_FRONT)].rx_count > 0u) {
+          if (radar_bufs_[0].empty() ||
+              radar_bufs_[0].back().mono_stamp_ns < pending_anchor_stamp_ns_) {
+            all_companions_ready = false;
+          }
+        }
+
+        const bool timed_out =
+          config_.max_skew_wait_ns == 0ULL ||
+          now_mono_ns >= pending_anchor_arrival_ns_ + config_.max_skew_wait_ns;
+        if (all_companions_ready || timed_out) {
+          capture_ns = pending_anchor_stamp_ns_;
+          last_emitted_anchor_ns_ = capture_ns;
+          pending_anchor_stamp_ns_ = 0;
+          pending_anchor_arrival_ns_ = 0;
+          should_emit = true;
+        }
+      }
+    } else {
+      // Fixed timer fallback when neither LIDAR_MAIN nor CAM_FRONT is enabled.
+      pending_anchor_stamp_ns_ = 0;
+      pending_anchor_arrival_ns_ = 0;
+      pending_anchor_bit_ = 0;
+      if (last_timer_emit_ns_ == 0 ||
+          now_mono_ns >= last_timer_emit_ns_ + config_.fixed_timer_period_ns) {
+        capture_ns = now_mono_ns;
+        last_timer_emit_ns_ = now_mono_ns;
+        should_emit = true;
+      }
     }
   }
   return should_emit ? build_frame(capture_ns, now_mono_ns, out_frame, out_lan_packet) : false;
+}
+
+std::string SensorHubCore::build_status_json(uint64_t now_mono_ns) const
+{
+  const uint32_t enabled = stream_enabled_mask_.load(std::memory_order_acquire);
+  const uint32_t anchor = active_anchor_bit();
+  const uint64_t emitted = frame_id_counter_.load(std::memory_order_acquire);
+  const uint64_t shm_drops = shm_ring_ ? shm_ring_->dropped_write_count() : 0ULL;
+
+  bool odom_has = false;
+  bool odom_standstill = false;
+  std::array<double, 3> bias{0.0, 0.0, 0.0};
+  if (odom_ != nullptr) {
+    odom_has = odom_->has_sample();
+    odom_standstill = odom_->is_standstill();
+    bias = odom_->gyro_bias();
+  }
+
+  uint32_t valid_mask = 0u;
+  std::array<StreamStats, 32> stats_copy{};
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    valid_mask = last_valid_mask_;
+    stats_copy = stats_;
+  }
+
+  auto anchor_name = [](uint32_t bit) -> const char * {
+    if (bit == e2e::ModalityMask::LIDAR_MAIN) return "LIDAR_MAIN";
+    if (bit == e2e::ModalityMask::CAM_FRONT) return "CAM_FRONT";
+    return "FIXED_TIMER";
+  };
+
+  struct NamedBit
+  {
+    const char * name;
+    uint32_t bit;
+  };
+  static constexpr std::array<NamedBit, 11> kStreams{{
+    {"cam_front", e2e::ModalityMask::CAM_FRONT},
+    {"cam_back", e2e::ModalityMask::CAM_BACK},
+    {"cam_fl", e2e::ModalityMask::CAM_FL},
+    {"cam_bl", e2e::ModalityMask::CAM_BL},
+    {"cam_fr", e2e::ModalityMask::CAM_FR},
+    {"cam_br", e2e::ModalityMask::CAM_BR},
+    {"lidar_main", e2e::ModalityMask::LIDAR_MAIN},
+    {"radar_front", e2e::ModalityMask::RADAR_FRONT},
+    {"imu_data", e2e::ModalityMask::IMU_DATA},
+    {"ego_odom", e2e::ModalityMask::EGO_ODOM},
+    {"gnss_goal", e2e::ModalityMask::GNSS_GOAL},
+  }};
+
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4);
+  oss << "{\"timestamp_ns\":" << now_mono_ns
+      << ",\"stream_enabled_mask\":" << enabled
+      << ",\"modality_valid_mask\":" << valid_mask
+      << ",\"active_anchor\":\"" << anchor_name(anchor) << "\""
+      << ",\"emitted_frames\":" << emitted
+      << ",\"shm_dropped_writes\":" << shm_drops
+      << ",\"odom_has_sample\":" << (odom_has ? "true" : "false")
+      << ",\"odom_standstill\":" << (odom_standstill ? "true" : "false")
+      << ",\"gyro_bias\":[" << bias[0] << "," << bias[1] << "," << bias[2] << "]"
+      << ",\"streams\":[";
+  for (std::size_t i = 0; i < kStreams.size(); ++i) {
+    if (i > 0) oss << ",";
+    const auto & s = stats_copy[bit_to_index(kStreams[i].bit)];
+    oss << "{\"id\":\"" << kStreams[i].name << "\""
+        << ",\"bit\":" << kStreams[i].bit
+        << ",\"enabled\":" << (((enabled & kStreams[i].bit) != 0u) ? "true" : "false")
+        << ",\"valid\":" << (s.valid ? "true" : "false")
+        << ",\"rx_count\":" << s.rx_count
+        << ",\"drop_count\":" << s.drop_count
+        << ",\"fps\":" << std::setprecision(2) << s.estimated_fps
+        << std::setprecision(4)
+        << ",\"age_ms\":" << s.last_age_ms << "}";
+  }
+  oss << "]}";
+  return oss.str();
 }
 
 StreamStats SensorHubCore::stream_stats(uint32_t modality_bit) const

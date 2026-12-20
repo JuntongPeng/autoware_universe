@@ -8,6 +8,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -102,6 +103,22 @@ std::vector<std::string> profile_topics(RecorderProfile profile)
     "/vehicle/status/gear_status",
     "/vehicle/status/control_mode",
     "/vehicle/status/actuation_status",
+    "/pacmod/steering_rpt",
+    "/pacmod/brake_rpt",
+    "/pacmod/accel_rpt",
+    "/pacmod/shift_rpt",
+    "/pacmod/turn_rpt",
+    "/pacmod/vehicle_speed_rpt",
+    "/pacmod/wheel_speed_rpt",
+    "/pacmod/global_rpt",
+    "/pacmod/steering_aux_rpt",
+    "/pacmod/brake_aux_rpt",
+    "/pacmod/accel_aux_rpt",
+    "/pacmod/shift_aux_rpt",
+    "/radar_1/radar_tracks",
+    "/radar_1/objects",
+    "/radar_1/esr_track",
+    "/radar_1/esr_status_1",
     "/tf",
     "/tf_static",
     "/sensing/radar/front/scan",
@@ -111,21 +128,49 @@ std::vector<std::string> profile_topics(RecorderProfile profile)
     "/e2e/shadow/metrics",
     "/control/command/control_cmd",
     "/e2e/safety/state",
+    "/e2e/sensor_hub/status",
+    "/e2e/safety_supervisor/status",
     "/diagnostics",
     "/e2e/bookmarks",
   };
   if (profile == RecorderProfile::TRAINING_FULL || profile == RecorderProfile::DEBUG_RAW) {
     topics.push_back("/sensing/lidar/top/pointcloud_roi");
+    topics.push_back("/sensing/lidar/top/pointcloud_before_sync");
+    topics.push_back("/velodyne_points");
+    topics.push_back("/sensing/radar/front_center/tracks");
     topics.push_back("/sensing/imu/imu_raw");
     topics.push_back("/sensing/imu/imu_data");
+    topics.push_back("/novatel/oem7/imu/data");
+    topics.push_back("/novatel/oem7/imu/data_raw");
+    topics.push_back("/novatel/oem7/fix");
+    topics.push_back("/novatel/oem7/inspva");
     topics.push_back("/sensing/gnss/pose_with_covariance");
     topics.push_back("/sensing/camera/camera_info");
+    topics.push_back("/camera0/image_raw/compressed");
+    topics.push_back("/camera0/camera_info");
+    topics.push_back("/camera1/image_raw/compressed");
+    topics.push_back("/camera1/camera_info");
     topics.push_back("/e2e/sensor_hub/masks");
+    const char * cam_names[6] = {
+      "CAM_FRONT", "CAM_BACK", "CAM_FRONT_LEFT", "CAM_BACK_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK_RIGHT"};
+    for (const char * c : cam_names) {
+      topics.push_back(std::string("/sensing/camera/") + c + "/image_raw/compressed");
+      topics.push_back(std::string("/sensing/camera/") + c + "/camera_info");
+    }
   }
   if (profile == RecorderProfile::DEBUG_RAW) {
+    topics.push_back("/camera0/image_raw");
+    topics.push_back("/camera1/image_raw");
+    topics.push_back("/pacmod/from_can_bus");
+    topics.push_back("/radar_1/from_can_bus");
     topics.push_back("/sensing/camera/cam_front/image_raw");
     topics.push_back("/sensing/lidar/top/pointcloud_raw_ex");
     topics.push_back("/e2e/lan/transport_stats");
+    const char * cam_names[6] = {
+      "CAM_FRONT", "CAM_BACK", "CAM_FRONT_LEFT", "CAM_BACK_LEFT", "CAM_FRONT_RIGHT", "CAM_BACK_RIGHT"};
+    for (const char * c : cam_names) {
+      topics.push_back(std::string("/sensing/camera/") + c + "/image_raw");
+    }
   }
   return topics;
 }
@@ -245,6 +290,7 @@ bool RingRecorder::open_continuous_writer_locked(uint64_t now_ns, std::string * 
   if (!continuous_writer_.open(active_continuous_path_, "ros2", "e2e_mcap_lite/1.0", error)) {
     return false;
   }
+  last_continuous_path_ = active_continuous_path_;
   continuous_open_ = true;
   continuous_open_time_ns_ = now_ns;
   for (const auto & s : schemas_) {
@@ -329,9 +375,34 @@ void RingRecorder::update_session_metadata(const ShadowSessionMetadata & session
   }
 }
 
+void RingRecorder::set_custom_topics(const std::vector<std::string> & topics)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  custom_topics_.clear();
+  for (const auto & t : topics) {
+    if (t.empty()) continue;
+    if (std::find(custom_topics_.begin(), custom_topics_.end(), t) == custom_topics_.end()) {
+      custom_topics_.push_back(t);
+    }
+  }
+}
+
+std::vector<std::string> RingRecorder::custom_topics() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return custom_topics_;
+}
+
 bool RingRecorder::is_topic_allowed_locked(const std::string & topic) const
 {
   if (is_always_allowed_topic(topic)) return true;
+  if (!custom_topics_.empty()) {
+    return std::find(custom_topics_.begin(), custom_topics_.end(), topic) != custom_topics_.end();
+  }
+  if (std::find(config_.extra_topics.begin(), config_.extra_topics.end(), topic) !=
+      config_.extra_topics.end()) {
+    return true;
+  }
   const auto allowed = profile_topics(profile_);
   return std::find(allowed.begin(), allowed.end(), topic) != allowed.end();
 }
@@ -431,6 +502,7 @@ bool RingRecorder::push_message(
   }
   ring_.back().byte_size += size;
   ring_.back().messages.push_back(std::move(msg));
+  rate_window_bytes_ += size;
   evict_old_segments_locked(log_time_ns);
   return true;
 }
@@ -669,6 +741,24 @@ bool RingRecorder::flush_clip_locked(const PendingClip & clip, RecordedClipInfo 
   return true;
 }
 
+void RingRecorder::update_triggers(
+  double pre_roll_s, double post_roll_s, double ade_3s_m, double fde_2s_m, double lat_err_1s_m)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (pre_roll_s > 0.0) {
+    config_.pre_roll_s = std::clamp(pre_roll_s, 1.0, 60.0);
+    pre_roll_ns_ = sec_to_ns(config_.pre_roll_s);
+  }
+  if (post_roll_s > 0.0) {
+    config_.post_roll_s = std::clamp(post_roll_s, 1.0, 60.0);
+    post_roll_ns_ = sec_to_ns(config_.post_roll_s);
+  }
+  if (ade_3s_m > 0.0) config_.trigger_ade_3s_m = ade_3s_m;
+  if (fde_2s_m > 0.0) config_.trigger_fde_2s_m = fde_2s_m;
+  if (lat_err_1s_m > 0.0) config_.trigger_lat_err_1s_m = lat_err_1s_m;
+  max_clip_ns_ = std::max<uint64_t>(pre_roll_ns_ + post_roll_ns_, sec_to_ns(config_.max_clip_s));
+}
+
 RecorderStatus RingRecorder::status() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -692,6 +782,79 @@ RecorderStatus RingRecorder::status() const
   st.active_continuous_path = continuous_open_ ? active_continuous_path_ : "";
   st.flushed_clips = flushed_clips_;
   return st;
+}
+
+std::string RingRecorder::status_json(const std::vector<std::string> & subscribed_topics) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  double ring_dur_s = 0.0;
+  uint64_t ring_bytes = 0;
+  if (!ring_.empty()) {
+    const uint64_t span = ring_.back().end_ns >= ring_.front().start_ns
+                            ? (ring_.back().end_ns - ring_.front().start_ns)
+                            : 0ULL;
+    ring_dur_s = static_cast<double>(span) * 1e-9;
+    for (const auto & seg : ring_) ring_bytes += seg.byte_size;
+  }
+  const double ring_fill_pct =
+    (config_.ring_duration_s > 0.0)
+      ? std::clamp((ring_dur_s / config_.ring_duration_s) * 100.0, 0.0, 100.0)
+      : 0.0;
+  const double free_gb = static_cast<double>(last_free_bytes_) / (1024.0 * 1024.0 * 1024.0);
+
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(2);
+  oss << "{\"mode\":\"" << to_string(mode_) << "\""
+      << ",\"profile\":\"" << to_string(profile_) << "\""
+      << ",\"recording\":" << ((mode_ != RecorderMode::IDLE) ? "true" : "false")
+      << ",\"disk_health\":\"" << to_string(disk_health_) << "\""
+      << ",\"disk_free_gb\":" << free_gb
+      << ",\"write_rate_mb_s\":" << write_rate_mb_s_
+      << ",\"ring_duration_s\":" << ring_dur_s
+      << ",\"ring_fill_pct\":" << ring_fill_pct
+      << ",\"ring_bytes\":" << ring_bytes
+      << ",\"pending_clips\":" << pending_clips_.size()
+      << ",\"total_messages_written\":" << total_messages_written_
+      << ",\"total_bytes_written\":" << total_bytes_written_
+      << ",\"active_continuous_path\":\"" << json_escape(continuous_open_ ? active_continuous_path_ : "") << "\""
+      << ",\"last_continuous_path\":\"" << json_escape(last_continuous_path_) << "\""
+      << ",\"triggers\":{"
+      << "\"pre_s\":" << config_.pre_roll_s
+      << ",\"post_s\":" << config_.post_roll_s
+      << ",\"ade_thresh_m\":" << config_.trigger_ade_3s_m
+      << ",\"fde_2s_thresh_m\":" << config_.trigger_fde_2s_m
+      << ",\"lat_err_1s_thresh_m\":" << config_.trigger_lat_err_1s_m
+      << "},\"custom_topics\":[";
+  for (std::size_t i = 0; i < custom_topics_.size(); ++i) {
+    if (i > 0) oss << ",";
+    oss << "\"" << json_escape(custom_topics_[i]) << "\"";
+  }
+  oss << "],\"subscribed_topics\":[";
+  for (std::size_t i = 0; i < subscribed_topics.size(); ++i) {
+    if (i > 0) oss << ",";
+    oss << "\"" << json_escape(subscribed_topics[i]) << "\"";
+  }
+  oss << "],\"clips\":[";
+  const std::size_t start = (flushed_clips_.size() > 30u) ? (flushed_clips_.size() - 30u) : 0u;
+  for (std::size_t i = start; i < flushed_clips_.size(); ++i) {
+    if (i > start) oss << ",";
+    const auto & c = flushed_clips_[i];
+    oss << "{\"seq\":" << c.seq
+        << ",\"reason\":\"" << json_escape(c.reason) << "\""
+        << ",\"path\":\"" << json_escape(c.mcap_path) << "\""
+        << ",\"sidecar_path\":\"" << json_escape(c.sidecar_json_path) << "\""
+        << ",\"message_count\":" << c.message_count
+        << ",\"byte_size\":" << c.byte_size
+        << ",\"t_event_ns\":" << c.t_event_ns
+        << ",\"tags\":[";
+    for (std::size_t j = 0; j < c.tags.size(); ++j) {
+      if (j > 0) oss << ",";
+      oss << "\"" << json_escape(c.tags[j]) << "\"";
+    }
+    oss << "]}";
+  }
+  oss << "]}";
+  return oss.str();
 }
 
 std::vector<RecordedClipInfo> RingRecorder::flushed_clips() const

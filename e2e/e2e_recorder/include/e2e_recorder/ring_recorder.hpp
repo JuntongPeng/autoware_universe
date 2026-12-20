@@ -94,6 +94,9 @@ struct RecorderConfig
   double trigger_sustain_s{0.5};
   double trigger_cooldown_s{5.0};
 
+  // Additional topics explicitly allowed beyond the selected profile list.
+  std::vector<std::string> extra_topics;
+
   // Optional override for deterministic unit testing of statvfs guard.
   std::function<uint64_t(const std::string &)> free_bytes_provider;
 };
@@ -167,7 +170,16 @@ public:
   /// Evaluates disk health via statvfs (or injected provider).
   DiskHealth check_disk_health(uint64_t * out_free_bytes = nullptr);
 
+  /// Dynamically updates pre/post-roll and shadow-divergence trigger thresholds.
+  void update_triggers(
+    double pre_roll_s, double post_roll_s, double ade_3s_m, double fde_2s_m, double lat_err_1s_m);
+
+  /// Sets an explicit custom topic allowlist (non-empty overrides profile allowlist).
+  void set_custom_topics(const std::vector<std::string> & topics);
+  std::vector<std::string> custom_topics() const;
+
   RecorderStatus status() const;
+  std::string status_json(const std::vector<std::string> & subscribed_topics = {}) const;
   std::vector<RecordedClipInfo> flushed_clips() const;
 
 private:
@@ -246,7 +258,9 @@ private:
   McapLiteWriter continuous_writer_;
   bool continuous_open_{false};
   std::string active_continuous_path_;
+  std::string last_continuous_path_;
   uint64_t continuous_open_time_ns_{0};
+  std::vector<std::string> custom_topics_;
 
   // Shadow divergence state.
   bool divergence_active_{false};

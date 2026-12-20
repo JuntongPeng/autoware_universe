@@ -1,0 +1,103 @@
+# E2E Cockpit & Middleware sensor availability and default viewport profile.
+# Edit this file (or update it via System Control Center -> Sensor Profile) and reload.
+#
+# Note on camera0 / camera1:
+# This vehicle has 2 front-view Allied Vision Mako cameras (one Wide, one Tele).
+# If Wide and Tele are physically swapped between camera0 and camera1, simply swap
+# the `label` (or `process_id` / `topic` / `info_topic`) fields below and click
+# "Reload YAML" in the Cockpit UI.
+
+profile_name: "pacifica_vehicle_v1"
+
+viewport:
+  # Supported layouts: "split-side" (BEV left + cams right), "split" (BEV top + cams bottom),
+  #                    "bev" (full BEV), "cam" (full camera wall)
+  default_layout: "split-side"
+  show_bev: true
+  cam_columns: "auto"
+
+sensors:
+  cam_front:
+    enabled: true
+    label: "CAM Front Wide (cam0)"
+    process_id: "vimbax_camera0"
+    topic: "/camera0/image_raw"
+    info_topic: "/camera0/camera_info"
+    target_fps: 11.3
+    hub_slot: 0
+
+  cam_fl:
+    enabled: true
+    label: "CAM Front Tele (cam1)"
+    process_id: "vimbax_camera1"
+    topic: "/camera1/image_raw"
+    info_topic: "/camera1/camera_info"
+    target_fps: 11.3
+    hub_slot: 2
+
+  cam_fr:
+    enabled: false
+    label: "CAM Front-Right"
+    topic: "/sensing/camera/CAM_FRONT_RIGHT/image_raw"
+    info_topic: "/sensing/camera/CAM_FRONT_RIGHT/camera_info"
+    target_fps: 20.0
+    hub_slot: 4
+
+  cam_back:
+    enabled: false
+    label: "CAM Back"
+    topic: "/sensing/camera/CAM_BACK/image_raw"
+    info_topic: "/sensing/camera/CAM_BACK/camera_info"
+    target_fps: 20.0
+    hub_slot: 1
+
+  cam_bl:
+    enabled: false
+    label: "CAM Back-Left"
+    topic: "/sensing/camera/CAM_BACK_LEFT/image_raw"
+    info_topic: "/sensing/camera/CAM_BACK_LEFT/camera_info"
+    target_fps: 20.0
+    hub_slot: 3
+
+  cam_br:
+    enabled: false
+    label: "CAM Back-Right"
+    topic: "/sensing/camera/CAM_BACK_RIGHT/image_raw"
+    info_topic: "/sensing/camera/CAM_BACK_RIGHT/camera_info"
+    target_fps: 20.0
+    hub_slot: 5
+
+  lidar_main:
+    enabled: true
+    label: "Velodyne VLP-32C"
+    process_id: "velodyne_vlp32c"
+    topic: "/velodyne_points"
+    target_fps: 10.0
+
+  radar_front:
+    enabled: true
+    label: "Delphi ESR Radar"
+    process_id: "delphi_radar"
+    topic: "/radar_1/radar_tracks"
+    target_fps: 15.0
+
+  imu_raw:
+    enabled: true
+    label: "NovAtel IMU"
+    process_id: "novatel_oem7"
+    topic: "/novatel/oem7/imu/data"
+    target_fps: 100.0
+
+  gnss_rx:
+    enabled: true
+    label: "NovAtel GNSS"
+    process_id: "novatel_oem7"
+    topic: "/novatel/oem7/fix"
+    target_fps: 10.0
+
+  vehicle_can:
+    enabled: true
+    label: "Vehicle CAN (PACMod3)"
+    process_id: "pacmod3_dbw"
+    topic: "/pacmod/steering_rpt"
+    target_fps: 50.0
